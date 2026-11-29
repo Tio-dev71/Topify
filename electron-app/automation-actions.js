@@ -920,6 +920,22 @@ async function taskFbBuffPost(page, config, profileId) {
   }
   await safeWait(page, 3000 + Math.random() * 2000);
 
+  // Chờ thêm tối đa 6s để modal bài viết hoặc nội dung chính dựng xong nút tương tác (tránh proxy chậm)
+  await page.waitForFunction(() => {
+    const dialogs = Array.from(document.querySelectorAll('div[role="dialog"]')).filter(d => {
+      const style = window.getComputedStyle(d);
+      if (style.display === 'none' || style.visibility === 'hidden') return false;
+      const r = d.getBoundingClientRect();
+      return r.width >= 350 && r.height >= 300 && d.getAttribute('aria-hidden') !== 'true';
+    });
+    if (dialogs.length > 0) {
+      const top = dialogs[dialogs.length - 1];
+      return top.querySelectorAll('[role="button"], [contenteditable="true"]').length > 0;
+    }
+    const main = document.querySelector('[role="main"]');
+    return Boolean(main && main.querySelectorAll('[role="button"]').length > 0);
+  }, { timeout: 6000 }).catch(() => {});
+
   // Kiểm tra nếu bị redirect sang trang đăng nhập hoặc checkpoint
   const currentUrl = page.url();
   if (currentUrl.includes('/login') || currentUrl.includes('/checkpoint') || currentUrl.includes('stype=lo')) {
@@ -976,16 +992,88 @@ async function taskFbBuffPost(page, config, profileId) {
   await safeWait(page, 2000);
 
   console.log('[BuffPost] Tìm bài viết chính và kiểm tra nút tương tác...');
-  // Cuộn bằng chuột thật (wheel) để hoạt động cả khi bài viết mở trong popup/modal
-  const wheelScroll = async (deltaY) => {
+
+  // Cuộn ĐÚNG container của bài viết đang mở (ưu tiên khung scroll bên trong popup/modal bài viết, tuyệt đối không lướt nhầm trang nền phía sau)
+  const scrollPostContainer = async (deltaY) => {
     try {
-      const vp = await safePageEvaluate(page, () => ({ w: window.innerWidth, h: window.innerHeight }));
-      await page.mouse.move(vp.w / 2, vp.h / 2);
-      for (let i = 0; i < 4; i++) {
-        await page.mouse.wheel(0, deltaY / 4);
-        await new Promise(r => setTimeout(r, 200));
+      const info = await safePageEvaluate(page, (dy) => {
+        const dialogs = Array.from(document.querySelectorAll('div[role="dialog"]')).filter(d => {
+          const style = window.getComputedStyle(d);
+          if (style.display === 'none' || style.visibility === 'hidden') return false;
+          if (d.getAttribute('aria-hidden') === 'true') return false;
+          const r = d.getBoundingClientRect();
+          return r.width >= 350 && r.height >= 300;
+        });
+
+        const activeDialog = dialogs.length > 0 ? dialogs[dialogs.length - 1] : null;
+        if (activeDialog) {
+          // Tìm vùng có thanh cuộn bên trong modal bài viết
+          const allEls = [activeDialog, ...Array.from(activeDialog.querySelectorAll('*'))];
+          const scrollables = allEls.filter(el => {
+            const style = window.getComputedStyle(el);
+            const ovY = style.overflowY;
+            if (ovY !== 'auto' && ovY !== 'scroll' && ovY !== 'overlay') return false;
+            if (el.scrollHeight <= el.clientHeight + 20) return false;
+            const r = el.getBoundingClientRect();
+            return r.width >= 300 && r.height >= 150;
+          });
+
+          // Ưu tiên container lớn nhất có thể cuộn được chứa nội dung bài viết
+          scrollables.sort((a, b) => (b.clientWidth * b.clientHeight) - (a.clientWidth * a.clientHeight));
+          const candidates = scrollables.length > 0 ? scrollables : [activeDialog];
+
+          let moved = false;
+          let usedTarget = candidates[0];
+          let afterTop = 0;
+          for (const candidate of candidates) {
+            const beforeTop = candidate.scrollTop;
+            candidate.scrollTop = beforeTop + dy;
+            candidate.dispatchEvent(new Event('scroll', { bubbles: true }));
+            afterTop = candidate.scrollTop;
+            if (Math.abs(afterTop - beforeTop) > 1) {
+              moved = true;
+              usedTarget = candidate;
+              break;
+            }
+          }
+          const rect = usedTarget.getBoundingClientRect();
+
+          return {
+            mode: 'dialog',
+            moved,
+            atBottom: afterTop + usedTarget.clientHeight >= usedTarget.scrollHeight - 10,
+            cx: rect.left + rect.width / 2,
+            cy: rect.top + rect.height / 2,
+          };
+        }
+
+        // Không có modal -> cuộn trang chính
+        const beforeY = window.scrollY;
+        window.scrollBy(0, dy);
+        const afterY = window.scrollY;
+        const main = document.querySelector('[role="main"]') || document.body;
+        const mRect = main.getBoundingClientRect();
+        return {
+          mode: 'window',
+          moved: Math.abs(afterY - beforeY) > 1,
+          atBottom: afterY + window.innerHeight >= document.documentElement.scrollHeight - 10,
+          cx: Math.max(50, Math.min(window.innerWidth - 50, mRect.left + mRect.width / 2)),
+          cy: window.innerHeight / 2,
+        };
+      }, deltaY);
+
+      // Chỉ fallback sang mouse.wheel khi container CHƯA ở cuối và scrollTop không tự nhích (tránh scroll-chain lướt trang nền ngoài modal)
+      if (info && !info.moved && !info.atBottom && info.cx && info.cy) {
+        await page.mouse.move(info.cx, info.cy);
+        for (let i = 0; i < 4; i++) {
+          await page.mouse.wheel(0, deltaY / 4);
+          await new Promise(r => setTimeout(r, 150));
+        }
       }
-    } catch (e) {}
+      return info || { mode: 'unknown', moved: false, atBottom: false };
+    } catch (e) {
+      return { mode: 'error', moved: false, atBottom: false };
+    }
   };
 
   // Xác định các hành động cần thực hiện
@@ -1010,16 +1098,35 @@ async function taskFbBuffPost(page, config, profileId) {
     console.log('[Buff LIKE] Đang tìm nút Thích của bài viết chính (loại trừ bình luận)...');
     
     let likeResult = { success: false, reason: 'NOT_FOUND' };
-    for (let attempt = 0; attempt < 4; attempt++) {
+    let consecutiveBottomCount = 0;
+    for (let attempt = 0; attempt < 8; attempt++) {
       if (attempt > 0) {
-        // Cuộn nhẹ 250px nếu chưa thấy nút ở vị trí hiện tại
-        await wheelScroll(250);
-        await safeWait(page, 800);
+        // Cuộn bên trong bài viết đang mở để tìm thanh Thích / Bình luận / Chia sẻ
+        const scrollInfo = await scrollPostContainer(450);
+        await safeWait(page, 900);
+        if (scrollInfo?.atBottom) {
+          consecutiveBottomCount++;
+        } else {
+          consecutiveBottomCount = 0;
+        }
       }
 
-      // Bước 1.1: Quét và đánh dấu nút Thích chính xác của bài viết
+      // Bước 1.1: Quét và đánh dấu nút Thích chính xác của bài viết (chỉ trong modal đang mở nếu có modal)
       const markResult = await safePageEvaluate(page, () => {
         document.querySelectorAll('[data-topify-like-btn]').forEach(el => el.removeAttribute('data-topify-like-btn'));
+
+        const dialogs = Array.from(document.querySelectorAll('div[role="dialog"]')).filter(d => {
+          const style = window.getComputedStyle(d);
+          if (style.display === 'none' || style.visibility === 'hidden') return false;
+          if (d.getAttribute('aria-hidden') === 'true') return false;
+          const r = d.getBoundingClientRect();
+          return r.width >= 350 && r.height >= 300;
+        });
+        const activeDialog = dialogs.length > 0 ? dialogs[dialogs.length - 1] : null;
+        // Khi bài viết mở trong dialog modal, CHỈ tìm bên trong modal đó, KHÔNG rơi xuống [role="main"] phía sau!
+        const roots = activeDialog
+          ? [activeDialog]
+          : [document.querySelector('[role="main"]'), document.body].filter(Boolean);
 
         // Hàm kiểm tra chuẩn xác: loại trừ nút like nhỏ của bình luận
         const isCommentDescendant = (el) => {
@@ -1028,21 +1135,22 @@ async function taskFbBuffPost(page, config, profileId) {
           const commentArt = el.closest('div[role="article"]');
           if (commentArt) {
             const artAria = (commentArt.getAttribute('aria-label') || '').toLowerCase();
-            if (artAria.includes('bình luận') || artAria.includes('comment') || artAria.includes('của ') || artAria.includes('by ')) {
+            if (artAria.includes('bình luận') || artAria.includes('comment') || artAria.includes('của ') || artAria.includes('by ') || artAria.includes('phản hồi') || artAria.includes('reply')) {
               return true;
             }
           }
-          // Nút Like của comment là text link nhỏ (chiều cao < 28px hoặc chiều ngang < 50px)
+          // Chặn nút nhỏ của comment nhưng vẫn cho phép pill nút Like dạng icon+số ([👍 8]) của bài viết
           const rect = el.getBoundingClientRect();
-          if (rect.height < 28 || rect.width < 50) return true;
+          if (rect.width <= 0 || rect.height <= 0) return true;
+          if (rect.height < 20 || rect.width < 24) return true;
           return false;
         };
 
-        const roots = [
-          document.querySelector('div[role="dialog"]'),
-          document.querySelector('[role="main"]'),
-          document.body
-        ].filter(Boolean);
+        const isReactionsSummaryBtn = (aria, text) => {
+          return aria.includes('xem ai') || aria.includes('xem những') || aria.includes('see who') ||
+                 aria.includes('tất cả cảm xúc') || aria.includes('all reactions') ||
+                 aria.includes('người đã bày tỏ') || aria.includes('people reacted');
+        };
 
         let targetLikeBtn = null;
 
@@ -1053,29 +1161,51 @@ async function taskFbBuffPost(page, config, profileId) {
             if (isCommentDescendant(b)) return false;
             const text = (b.innerText || '').toLowerCase().trim();
             const aria = (b.getAttribute('aria-label') || '').toLowerCase().trim();
+            if (isReactionsSummaryBtn(aria, text)) return false;
 
-            const isLikeText = text === 'thích' || text === 'like' || text.startsWith('thích') || text.startsWith('like');
-            const isLikeAria = aria === 'thích' || aria === 'like' || 
-                               aria.includes('bày tỏ cảm xúc') || aria.includes('react') ||
-                               aria.includes('gỡ bày tỏ cảm xúc') || aria.includes('bỏ thích') || aria.includes('unlike') ||
+            const isLikeText = text === 'thích' || text === 'like' || text === 'đã thích' ||
+                               text.startsWith('thích') || text.startsWith('like');
+            const isLikeAria = aria === 'thích' || aria === 'like' ||
+                               aria === 'bày tỏ cảm xúc' || aria === 'react' ||
+                               aria === 'thích bài viết' || aria === 'like post' ||
+                               aria.includes('gỡ bày tỏ cảm xúc') || aria.includes('bỏ thích') ||
+                               aria.includes('unlike') || aria.includes('remove like') ||
+                               aria.includes('remove reaction') || aria.includes('thay đổi cảm xúc') ||
+                               aria.includes('change reaction') ||
+                               aria.startsWith('gỡ ') || aria.startsWith('remove ') ||
                                aria.startsWith('thích') || aria.startsWith('like');
 
-            return (isLikeText || isLikeAria) && 
+            return (isLikeText || isLikeAria) &&
+                   !aria.includes('thích trang') && !aria.includes('like page') &&
+                   !text.includes('thích trang') && !text.includes('like page') &&
                    !aria.includes('chia sẻ') && !aria.includes('share') && !text.includes('chia sẻ') &&
-                   !aria.includes('bình luận') && !aria.includes('comment') && !text.includes('bình luận');
+                   !aria.includes('bình luận') && !aria.includes('comment') && !text.includes('bình luận') &&
+                   !aria.includes('phản hồi') && !aria.includes('reply');
           });
         }
 
         if (!targetLikeBtn) return { found: false };
 
-        const aria = (targetLikeBtn.getAttribute('aria-label') || '').toLowerCase().trim();
-        const text = (targetLikeBtn.innerText || '').toLowerCase().trim();
-        const isAlreadyLiked = aria.includes('gỡ') || aria.includes('bỏ') || aria.includes('remove') || aria.includes('unlike') ||
-                               targetLikeBtn.getAttribute('aria-pressed') === 'true' || 
-                               (targetLikeBtn.style && targetLikeBtn.style.color && targetLikeBtn.style.color.includes('rgb(8, 102, 255)')) ||
-                               Boolean(targetLikeBtn.querySelector('[class*="active"], [style*="rgb(8, 102, 255)"], [class*="x14ctfv"]'));
+        const checkLikedState = (btn) => {
+          const aria = (btn.getAttribute('aria-label') || '').toLowerCase().trim();
+          const text = (btn.innerText || '').toLowerCase().trim();
+          if (
+            aria.includes('gỡ') || aria.includes('bỏ') || aria.includes('remove') ||
+            aria.includes('unlike') || aria.includes('thay đổi cảm xúc') || aria.includes('change reaction') ||
+            text.includes('đã thích') || btn.getAttribute('aria-pressed') === 'true'
+          ) {
+            return true;
+          }
+          const inlineBlue = btn.style && btn.style.color && btn.style.color.includes('rgb(8, 102, 255)');
+          if (inlineBlue || btn.querySelector('[class*="active"], [style*="rgb(8, 102, 255)"], [class*="x14ctfv"]')) {
+            return true;
+          }
+          const activeColors = new Set(['rgb(8, 102, 255)', 'rgb(24, 119, 242)', 'rgb(32, 120, 244)', 'rgb(243, 62, 88)']);
+          const nodes = [btn, ...Array.from(btn.querySelectorAll('span, i, svg'))];
+          return nodes.some(n => activeColors.has(window.getComputedStyle(n).color));
+        };
 
-        if (isAlreadyLiked) {
+        if (checkLikedState(targetLikeBtn)) {
           return { found: true, alreadyLiked: true };
         }
 
@@ -1091,7 +1221,11 @@ async function taskFbBuffPost(page, config, profileId) {
       });
 
       if (!markResult.found) {
-        await new Promise(r => setTimeout(r, 1200));
+        if (consecutiveBottomCount >= 2) {
+          console.warn('[Buff LIKE] Đã cuộn tới cuối bài viết nhưng không thấy nút Thích.');
+          break;
+        }
+        await new Promise(r => setTimeout(r, 800));
         continue;
       }
 
@@ -1103,36 +1237,51 @@ async function taskFbBuffPost(page, config, profileId) {
       // Bước 1.2: Thực hiện CLICK THẬT (Native Pointer Click bằng Playwright)
       await safeWait(page, 400);
       try {
-        await page.locator('[data-topify-like-btn="1"]').first().click({ timeout: 4000, force: true });
+        await page.locator('[data-topify-like-btn="1"]').first().click({ timeout: 4000 });
       } catch (clickErr) {
-        if (markResult.x && markResult.y) {
-          await page.mouse.click(markResult.x, markResult.y);
+        try {
+          await page.locator('[data-topify-like-btn="1"]').first().click({ timeout: 3000, force: true });
+        } catch (forceErr) {
+          if (markResult.x && markResult.y) {
+            await page.mouse.click(markResult.x, markResult.y);
+          }
         }
       }
 
       await safeWait(page, 1500);
 
       // Bước 1.3: Xác minh Like đã thực sự được kích hoạt trên Facebook
-      const isNowLiked = await safePageEvaluate(page, () => {
+      const checkNowLiked = () => safePageEvaluate(page, () => {
         const btn = document.querySelector('[data-topify-like-btn="1"]');
         if (!btn) return false;
         const aria = (btn.getAttribute('aria-label') || '').toLowerCase().trim();
         const text = (btn.innerText || '').toLowerCase().trim();
-        return aria.includes('gỡ') || aria.includes('bỏ') || aria.includes('remove') || aria.includes('unlike') ||
-               btn.getAttribute('aria-pressed') === 'true' ||
-               (btn.style && btn.style.color && btn.style.color.includes('rgb(8, 102, 255)')) ||
-               Boolean(btn.querySelector('[class*="active"], [style*="rgb(8, 102, 255)"], [class*="x14ctfv"]'));
+        if (
+          aria.includes('gỡ') || aria.includes('bỏ') || aria.includes('remove') ||
+          aria.includes('unlike') || aria.includes('thay đổi cảm xúc') || aria.includes('change reaction') ||
+          text.includes('đã thích') || btn.getAttribute('aria-pressed') === 'true' ||
+          (btn.style && btn.style.color && btn.style.color.includes('rgb(8, 102, 255)')) ||
+          Boolean(btn.querySelector('[class*="active"], [style*="rgb(8, 102, 255)"], [class*="x14ctfv"]'))
+        ) {
+          return true;
+        }
+        const activeColors = new Set(['rgb(8, 102, 255)', 'rgb(24, 119, 242)', 'rgb(32, 120, 244)', 'rgb(243, 62, 88)']);
+        const nodes = [btn, ...Array.from(btn.querySelectorAll('span, i, svg'))];
+        return nodes.some(n => activeColors.has(window.getComputedStyle(n).color));
       });
+
+      let isNowLiked = await checkNowLiked();
 
       if (isNowLiked) {
         likeResult = { success: true, reason: 'CLICKED' };
         break;
       } else {
         // Nếu click trực tiếp chưa đổi màu, hover mở reaction dock rồi click Thích
+        let clickedReaction = false;
         try {
           await page.locator('[data-topify-like-btn="1"]').first().hover();
           await safeWait(page, 700);
-          const clickedReaction = await safePageEvaluate(page, () => {
+          clickedReaction = await safePageEvaluate(page, () => {
             const rx = Array.from(document.querySelectorAll('[role="dialog"] [role="button"], [role="toolbar"] [role="button"], div[role="region"] [role="button"]'));
             const rxBtn = rx.find(b => {
               const a = (b.getAttribute('aria-label') || '').toLowerCase();
@@ -1149,8 +1298,11 @@ async function taskFbBuffPost(page, config, profileId) {
           }
         } catch (e) {}
 
-        likeResult = { success: true, reason: 'CLICKED' };
-        break;
+        isNowLiked = await checkNowLiked();
+        if (isNowLiked || clickedReaction) {
+          likeResult = { success: true, reason: 'CLICKED' };
+          break;
+        }
       }
     }
 
@@ -1181,9 +1333,18 @@ async function taskFbBuffPost(page, config, profileId) {
       console.log(`[Buff COMMENT] Profile ${profileId} đã bình luận bài này trước đó (${config.targetUrl}). Bỏ qua để tránh spam.`);
       commentAlready = true;
     } else {
-      // Kiểm tra trực tiếp trên DOM xem tên tài khoản hiện tại đã bình luận trong bài viết chưa
+      // Kiểm tra trực tiếp trên DOM xem tên tài khoản hiện tại đã bình luận trong bài viết chưa (chỉ quét trong bài viết đang mở)
       const alreadyCommentedOnDom = await safePageEvaluate(page, () => {
-        const box = document.querySelector('div[contenteditable="true"][role="textbox"]');
+        const dialogs = Array.from(document.querySelectorAll('div[role="dialog"]')).filter(d => {
+          const style = window.getComputedStyle(d);
+          if (style.display === 'none' || style.visibility === 'hidden') return false;
+          if (d.getAttribute('aria-hidden') === 'true') return false;
+          const r = d.getBoundingClientRect();
+          return r.width >= 350 && r.height >= 300;
+        });
+        const root = dialogs.length > 0 ? dialogs[dialogs.length - 1] : (document.querySelector('[role="main"]') || document.body);
+
+        const box = root.querySelector('div[contenteditable="true"][role="textbox"]');
         const label = box ? (box.getAttribute('aria-label') || box.getAttribute('aria-placeholder') || '') : '';
         let myName = '';
         const viMatch = label.match(/Bình luận dưới tên\s+(.+)/i);
@@ -1192,7 +1353,7 @@ async function taskFbBuffPost(page, config, profileId) {
         else if (enMatch && enMatch[1]) myName = enMatch[1].replace(/\.\.\.$/, '').trim();
         if (!myName || myName.length < 2) return false;
 
-        const commentArticles = Array.from(document.querySelectorAll('div[role="article"], ul li'));
+        const commentArticles = Array.from(root.querySelectorAll('div[role="article"], ul li'));
         for (const art of commentArticles) {
           if (art.querySelector('[contenteditable="true"]')) continue;
           const artLabel = (art.getAttribute('aria-label') || '').toLowerCase();
@@ -1217,7 +1378,14 @@ async function taskFbBuffPost(page, config, profileId) {
         if (config.useAiComment) {
           try {
             postText = await safePageEvaluate(page, () => {
-              const dialog = document.querySelector('div[role="dialog"]');
+              const dialogs = Array.from(document.querySelectorAll('div[role="dialog"]')).filter(d => {
+                const style = window.getComputedStyle(d);
+                if (style.display === 'none' || style.visibility === 'hidden') return false;
+                if (d.getAttribute('aria-hidden') === 'true') return false;
+                const r = d.getBoundingClientRect();
+                return r.width >= 350 && r.height >= 300;
+              });
+              const dialog = dialogs.length > 0 ? dialogs[dialogs.length - 1] : null;
               const mainArticle = dialog || document.querySelector('[role="main"] div[role="article"]') || document.querySelector('[role="main"]');
               if (!mainArticle) return '';
 
@@ -1286,50 +1454,88 @@ async function taskFbBuffPost(page, config, profileId) {
           console.log('[Buff COMMENT] Không trích xuất được văn bản bài viết rõ ràng, sử dụng câu bình luận mẫu an toàn.');
         }
 
-    // Bước 2.1: Nhấp vào nút "Bình luận" trên thanh công cụ bài viết bằng Playwright native click
-    console.log('[Buff COMMENT] Đang tìm nút mở bình luận bài viết...');
-    const cmtBtnMarked = await safePageEvaluate(page, () => {
-      document.querySelectorAll('[data-topify-open-cmt]').forEach(el => el.removeAttribute('data-topify-open-cmt'));
-      const isCommentDescendant = (el) => {
-        if (!el) return false;
-        if (el.closest('ul') || el.closest('li') || el.closest('form')) return true;
-        const rect = el.getBoundingClientRect();
-        if (rect.height > 0 && rect.height < 26) return true;
-        return false;
-      };
+    // Bước 2.1: Kiểm tra xem ô nhập bình luận đã hiển thị sẵn trong bài viết mở chưa; nếu chưa thì nhấp nút "Bình luận"
+    const hasExistingBox = await safePageEvaluate(page, () => {
+      const dialogs = Array.from(document.querySelectorAll('div[role="dialog"]')).filter(d => {
+        const style = window.getComputedStyle(d);
+        if (style.display === 'none' || style.visibility === 'hidden') return false;
+        if (d.getAttribute('aria-hidden') === 'true') return false;
+        const r = d.getBoundingClientRect();
+        return r.width >= 350 && r.height >= 300;
+      });
+      const root = dialogs.length > 0 ? dialogs[dialogs.length - 1] : (document.querySelector('[role="main"]') || document.body);
+      const boxes = Array.from(root.querySelectorAll('[contenteditable="true"]'));
+      return boxes.some(b => {
+        const rect = b.getBoundingClientRect();
+        const label = (b.getAttribute('aria-label') || b.getAttribute('aria-placeholder') || '').toLowerCase();
+        return rect.height > 0 && rect.width > 0 && !label.includes('tìm kiếm') && !label.includes('search') && !label.includes('trả lời') && !label.includes('reply');
+      });
+    }).catch(() => false);
 
-      const roots = [...document.querySelectorAll('div[role="dialog"]'), document.querySelector('[role="main"]'), document.body].filter(Boolean);
-      for (const r of roots) {
-        const btns = Array.from(r.querySelectorAll('[role="button"]'));
-        const commentBtn = btns.find(b => {
-          if (isCommentDescendant(b)) return false;
-          const aria = (b.getAttribute('aria-label') || '').toLowerCase().trim();
-          const text = (b.innerText || '').toLowerCase().trim();
-          if ((aria.includes('bình luận') || aria.includes('comment')) && !aria.includes('thích') && !aria.includes('chia sẻ') && b.getBoundingClientRect().height >= 26) return true;
-          if ((text === 'bình luận' || text === 'comment') && b.getBoundingClientRect().height >= 26 && b.children.length < 5) return true;
+    if (!hasExistingBox) {
+      console.log('[Buff COMMENT] Đang tìm nút mở bình luận bài viết...');
+      const cmtBtnMarked = await safePageEvaluate(page, () => {
+        document.querySelectorAll('[data-topify-open-cmt]').forEach(el => el.removeAttribute('data-topify-open-cmt'));
+        const isCommentDescendant = (el) => {
+          if (!el) return false;
+          if (el.closest('ul') || el.closest('li') || el.closest('form')) return true;
+          const rect = el.getBoundingClientRect();
+          if (rect.width <= 0 || rect.height <= 0) return true;
+          if (rect.height < 20 || rect.width < 24) return true;
           return false;
+        };
+
+        const dialogs = Array.from(document.querySelectorAll('div[role="dialog"]')).filter(d => {
+          const style = window.getComputedStyle(d);
+          if (style.display === 'none' || style.visibility === 'hidden') return false;
+          if (d.getAttribute('aria-hidden') === 'true') return false;
+          const r = d.getBoundingClientRect();
+          return r.width >= 350 && r.height >= 300;
         });
+        const activeDialog = dialogs.length > 0 ? dialogs[dialogs.length - 1] : null;
+        const roots = activeDialog ? [activeDialog] : [document.querySelector('[role="main"]'), document.body].filter(Boolean);
 
-        if (commentBtn) {
-          commentBtn.scrollIntoView({ behavior: 'instant', block: 'center' });
-          commentBtn.setAttribute('data-topify-open-cmt', '1');
-          return true;
+        for (const r of roots) {
+          const btns = Array.from(r.querySelectorAll('[role="button"]'));
+          const commentBtn = btns.find(b => {
+            if (isCommentDescendant(b)) return false;
+            const aria = (b.getAttribute('aria-label') || '').toLowerCase().trim();
+            const text = (b.innerText || '').toLowerCase().trim();
+            if ((aria.includes('bình luận') || aria.includes('comment')) && !aria.includes('thích') && !aria.includes('chia sẻ')) return true;
+            if ((text === 'bình luận' || text === 'comment') && b.children.length < 5) return true;
+            return false;
+          });
+
+          if (commentBtn) {
+            commentBtn.scrollIntoView({ behavior: 'instant', block: 'center' });
+            commentBtn.setAttribute('data-topify-open-cmt', '1');
+            return true;
+          }
         }
-      }
-      return false;
-    });
+        return false;
+      });
 
-    if (cmtBtnMarked) {
-      await page.locator('[data-topify-open-cmt="1"]').first().click({ timeout: 4000 }).catch(() => {});
-      await safeWait(page, 1500);
+      if (cmtBtnMarked) {
+        await page.locator('[data-topify-open-cmt="1"]').first().click({ timeout: 4000 }).catch(() => {});
+        await safeWait(page, 1500);
+      }
     }
     
-    // Bước 2.2: Tìm ô nhập bình luận và focus bằng Playwright native click
+    // Bước 2.2: Tìm ô nhập bình luận và focus bằng Playwright native click (chỉ trong bài viết đang mở)
     let textBoxFocused = false;
-    for (let attempt = 0; attempt < 3 && !textBoxFocused; attempt++) {
+    for (let attempt = 0; attempt < 5 && !textBoxFocused; attempt++) {
       const found = await safePageEvaluate(page, async () => {
         document.querySelectorAll('[data-topify-cbox]').forEach(el => el.removeAttribute('data-topify-cbox'));
-        const roots = [...document.querySelectorAll('div[role="dialog"]'), document.querySelector('[role="main"]'), document.body].filter(Boolean);
+        const dialogs = Array.from(document.querySelectorAll('div[role="dialog"]')).filter(d => {
+          const style = window.getComputedStyle(d);
+          if (style.display === 'none' || style.visibility === 'hidden') return false;
+          if (d.getAttribute('aria-hidden') === 'true') return false;
+          const r = d.getBoundingClientRect();
+          return r.width >= 350 && r.height >= 300;
+        });
+        const activeDialog = dialogs.length > 0 ? dialogs[dialogs.length - 1] : null;
+        const roots = activeDialog ? [activeDialog] : [document.querySelector('[role="main"]'), document.body].filter(Boolean);
+
         const boxSet = new Set();
         for (const r of roots) r.querySelectorAll('[contenteditable="true"]').forEach(b => boxSet.add(b));
         const boxes = Array.from(boxSet).filter(b => {
@@ -1365,8 +1571,8 @@ async function taskFbBuffPost(page, config, profileId) {
           });
         }
       } else {
-        await wheelScroll(300);
-        await safeWait(page, 1000);
+        await scrollPostContainer(400);
+        await safeWait(page, 900);
       }
     }
 
@@ -1384,30 +1590,45 @@ async function taskFbBuffPost(page, config, profileId) {
       await humanType(page, finalComment);
       await safeWait(page, 1000);
       
-      // Bước 2.3: Gửi bình luận DUY NHẤT 1 LẦN (Nút gửi riêng HOẶC phím Enter, tuyệt đối không gửi đúp)
+      // Bước 2.3: Gửi bình luận (chỉ tìm nút Gửi ngay trong form/khung nhập của cbox, tuyệt đối không leo ra tới modal/bài viết)
       const sendBtnMarked = await safePageEvaluate(page, () => {
         document.querySelectorAll('[data-topify-send-btn]').forEach(el => el.removeAttribute('data-topify-send-btn'));
         const cbox = document.querySelector('[data-topify-cbox="1"]');
         if (!cbox) return false;
 
-        let container = cbox.parentElement;
-        for (let i = 0; i < 6 && container && container !== document.body; i++) {
-          const btns = Array.from(container.querySelectorAll('[role="button"]'));
+        const cboxRect = cbox.getBoundingClientRect();
+        const form = cbox.closest('form');
+        const scopes = [];
+        if (form) {
+          scopes.push(form);
+        } else {
+          let container = cbox.parentElement;
+          for (let i = 0; i < 3 && container && container !== document.body; i++) {
+            const role = container.getAttribute('role');
+            if (role === 'dialog' || role === 'article' || role === 'main') break;
+            scopes.push(container);
+            container = container.parentElement;
+          }
+        }
+
+        for (const scope of scopes) {
+          const btns = Array.from(scope.querySelectorAll('[role="button"], button'));
           const sendBtn = btns.find(b => {
+            if (b.getAttribute('aria-disabled') === 'true' || b.hasAttribute('disabled')) return false;
+            const rect = b.getBoundingClientRect();
+            if (rect.height <= 0 || rect.width <= 0) return false;
+            // Nút gửi phải nằm cùng khu vực với ô nhập bình luận (không thể nằm phía trên bài viết)
+            if (rect.top < cboxRect.top - 50) return false;
+
             const aria = (b.getAttribute('aria-label') || '').toLowerCase().trim();
             if (aria.includes('avatar') || aria.includes('dán') || aria.includes('sticker') ||
                 aria.includes('biểu tượng') || aria.includes('emoji') || aria.includes('ảnh') ||
                 aria.includes('tệp') || aria.includes('file') || aria.includes('gif')) {
               return false;
             }
-            if (aria === 'bình luận' || aria === 'comment' || aria === 'đăng' || aria === 'post' || 
+            if (aria === 'bình luận' || aria === 'comment' || aria === 'đăng' || aria === 'post' ||
                 aria === 'gửi' || aria === 'send' || aria.includes('nhấn enter') || aria.includes('gửi bình luận')) {
-              return b.getBoundingClientRect().height > 0;
-            }
-            const svg = b.querySelector('svg');
-            if (svg && b.getBoundingClientRect().height > 0) {
-              const html = svg.innerHTML.toLowerCase();
-              if (html.includes('path') && !aria) return true;
+              return true;
             }
             return false;
           });
@@ -1416,7 +1637,6 @@ async function taskFbBuffPost(page, config, profileId) {
             sendBtn.setAttribute('data-topify-send-btn', '1');
             return true;
           }
-          container = container.parentElement;
         }
         return false;
       });
@@ -1435,14 +1655,22 @@ async function taskFbBuffPost(page, config, profileId) {
 
       // Bước 2.4: Xác minh bình luận đã gửi
       const verifyComment = await safePageEvaluate(page, (commentText) => {
-        const cbox = document.querySelector('[data-topify-cbox="1"]') || document.querySelector('div[contenteditable="true"][role="textbox"]');
+        const dialogs = Array.from(document.querySelectorAll('div[role="dialog"]')).filter(d => {
+          const style = window.getComputedStyle(d);
+          if (style.display === 'none' || style.visibility === 'hidden') return false;
+          if (d.getAttribute('aria-hidden') === 'true') return false;
+          const r = d.getBoundingClientRect();
+          return r.width >= 350 && r.height >= 300;
+        });
+        const root = dialogs.length > 0 ? dialogs[dialogs.length - 1] : (document.querySelector('[role="main"]') || document.body);
+        const cbox = root.querySelector('[data-topify-cbox="1"]') || root.querySelector('div[contenteditable="true"][role="textbox"]');
         const boxText = cbox ? (cbox.innerText || '').trim() : '';
 
         // Nếu ô nhập rỗng hoặc đã không còn chứa chữ vừa gõ -> ĐÃ GỬI THÀNH CÔNG
         const boxCleared = boxText === '' || !boxText.includes(commentText.substring(0, 10));
 
         // Kiểm tra xem chữ có xuất hiện trong danh sách bình luận đã đăng
-        const articles = Array.from(document.querySelectorAll('div[role="article"], div[role="listitem"], ul li'));
+        const articles = Array.from(root.querySelectorAll('div[role="article"], div[role="listitem"], ul li'));
         const inFeed = articles.some(art => {
           if (art.querySelector('[contenteditable="true"]')) return false;
           return (art.innerText || '').includes(commentText);
@@ -1472,35 +1700,51 @@ async function taskFbBuffPost(page, config, profileId) {
     console.log('[Buff SHARE] Bắt đầu chia sẻ bài viết...');
     
     // Bước 3.1: Định vị và click nút "Chia sẻ" chính của bài viết bằng Playwright click
-    const shareBtnMarked = await safePageEvaluate(page, () => {
-      document.querySelectorAll('[data-topify-share-btn]').forEach(el => el.removeAttribute('data-topify-share-btn'));
-      const isCommentDescendant = (el) => {
-        if (!el) return false;
-        if (el.closest('ul') || el.closest('li') || el.closest('form')) return true;
-        const rect = el.getBoundingClientRect();
-        if (rect.height > 0 && rect.height < 26) return true;
-        return false;
-      };
-
-      const roots = [document.querySelector('div[role="dialog"]'), document.querySelector('[role="main"]'), document.body].filter(Boolean);
-      for (const root of roots) {
-        const btns = Array.from(root.querySelectorAll('[role="button"]'));
-        const shareBtn = btns.find(b => {
-          if (isCommentDescendant(b)) return false;
-          const aria = (b.getAttribute('aria-label') || '').toLowerCase().trim();
-          const text = (b.innerText || '').toLowerCase().trim();
-          return (aria.includes('chia sẻ') || aria.includes('share') || text === 'chia sẻ' || text === 'share') && 
-                 !aria.includes('thích') && !aria.includes('bình luận') && b.getBoundingClientRect().height >= 26;
-        });
-
-        if (shareBtn) {
-          shareBtn.scrollIntoView({ behavior: 'instant', block: 'center' });
-          shareBtn.setAttribute('data-topify-share-btn', '1');
-          return true;
-        }
+    let shareBtnMarked = false;
+    for (let attempt = 0; attempt < 5 && !shareBtnMarked; attempt++) {
+      if (attempt > 0) {
+        await scrollPostContainer(400);
+        await safeWait(page, 800);
       }
-      return false;
-    });
+      shareBtnMarked = await safePageEvaluate(page, () => {
+        document.querySelectorAll('[data-topify-share-btn]').forEach(el => el.removeAttribute('data-topify-share-btn'));
+        const isCommentDescendant = (el) => {
+          if (!el) return false;
+          if (el.closest('ul') || el.closest('li') || el.closest('form')) return true;
+          const rect = el.getBoundingClientRect();
+          if (rect.width <= 0 || rect.height <= 0) return true;
+          if (rect.height < 20 || rect.width < 24) return true;
+          return false;
+        };
+
+        const dialogs = Array.from(document.querySelectorAll('div[role="dialog"]')).filter(d => {
+          const style = window.getComputedStyle(d);
+          if (style.display === 'none' || style.visibility === 'hidden') return false;
+          if (d.getAttribute('aria-hidden') === 'true') return false;
+          const r = d.getBoundingClientRect();
+          return r.width >= 350 && r.height >= 300;
+        });
+        const activeDialog = dialogs.length > 0 ? dialogs[dialogs.length - 1] : null;
+        const roots = activeDialog ? [activeDialog] : [document.querySelector('[role="main"]'), document.body].filter(Boolean);
+        for (const root of roots) {
+          const btns = Array.from(root.querySelectorAll('[role="button"]'));
+          const shareBtn = btns.find(b => {
+            if (isCommentDescendant(b)) return false;
+            const aria = (b.getAttribute('aria-label') || '').toLowerCase().trim();
+            const text = (b.innerText || '').toLowerCase().trim();
+            return (aria.includes('chia sẻ') || aria.includes('share') || text === 'chia sẻ' || text === 'share') &&
+                   !aria.includes('thích') && !aria.includes('bình luận');
+          });
+
+          if (shareBtn) {
+            shareBtn.scrollIntoView({ behavior: 'instant', block: 'center' });
+            shareBtn.setAttribute('data-topify-share-btn', '1');
+            return true;
+          }
+        }
+        return false;
+      });
+    }
 
     if (!shareBtnMarked) {
       console.warn('[Buff SHARE] Không tìm thấy nút Chia sẻ của bài viết.');
