@@ -373,28 +373,31 @@ async function ensureFacebookAuthenticated(browser, page, accountData, profileId
     const curCookies = await browser.cookies('https://www.facebook.com').catch(() => []);
     const alreadyHasSessionAfterCaptcha = curCookies.some(c => c.name === 'c_user' && c.value);
 
-    if (!alreadyHasSessionAfterCaptcha) {
+    if (!alreadyHasSessionAfterCaptcha && !page.url().includes('remember_browser')) {
       console.log(`[Automation] Đang sinh mã 2FA TOTP cho UID ${uid}...`);
       const token = await generateTOTP(accountData.twoFactorCode);
       console.log(`[Automation] Mã 2FA sinh thành công: ${token}, đang nhập vào form xác thực...`);
 
       const codeInput = page.locator(
-        'input[type="text"]:visible, ' +
-        'input[type="tel"]:visible, ' +
-        'input[type="number"]:visible, ' +
-        'input[inputmode="numeric"]:visible, ' +
-        'input[autocomplete="one-time-code"]:visible, ' +
-        '#approvals_code:visible, ' +
-        'input[name="approvals_code"]:visible'
+        'input[type="text"]:not([disabled]):not([aria-busy="true"]):visible, ' +
+        'input[type="tel"]:not([disabled]):not([aria-busy="true"]):visible, ' +
+        'input[type="number"]:not([disabled]):not([aria-busy="true"]):visible, ' +
+        'input[inputmode="numeric"]:not([disabled]):not([aria-busy="true"]):visible, ' +
+        'input[autocomplete="one-time-code"]:not([disabled]):not([aria-busy="true"]):visible, ' +
+        '#approvals_code:not([disabled]):visible, ' +
+        'input[name="approvals_code"]:not([disabled]):visible'
       ).first();
 
       let found2FA = await codeInput.isVisible({ timeout: 8000 }).catch(() => false);
-      if (found2FA) {
-        await codeInput.fill(token);
-      } else {
+      let filledViaLocator = false;
+      if (found2FA && await codeInput.isEnabled({ timeout: 1500 }).catch(() => false)) {
+        await codeInput.fill(token, { timeout: 6000 }).then(() => { filledViaLocator = true; }).catch(() => {});
+      }
+      if (!filledViaLocator && !page.url().includes('remember_browser')) {
         // Fallback JS evaluate cho form React 2FA mới
         found2FA = await safePageEvaluate(page, (totpCode) => {
           const candidates = Array.from(document.querySelectorAll('input')).filter(el => {
+            if (el.disabled || el.getAttribute('aria-busy') === 'true') return false;
             const rect = el.getBoundingClientRect();
             const style = window.getComputedStyle(el);
             const isHidden = el.type === 'hidden' || el.type === 'submit' || el.type === 'checkbox' || el.type === 'radio';
@@ -402,6 +405,7 @@ async function ensureFacebookAuthenticated(browser, page, accountData, profileId
           });
           if (candidates.length === 0) return false;
           const target = candidates[0];
+          if (target.value && target.value.trim() === totpCode) return true;
           target.focus();
           const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
           setter.call(target, totpCode);
@@ -411,7 +415,7 @@ async function ensureFacebookAuthenticated(browser, page, accountData, profileId
         }, token).catch(() => false);
       }
 
-      if (found2FA) {
+      if (found2FA && !page.url().includes('remember_browser')) {
         await safeWait(page, 500);
         const continue2FA = page.locator(
           'div[role="button"]:has-text("Continue"):visible, ' +
@@ -425,12 +429,14 @@ async function ensureFacebookAuthenticated(browser, page, accountData, profileId
         ).first();
 
         if (await continue2FA.isVisible({ timeout: 3000 }).catch(() => false)) {
-          await continue2FA.click({ force: true });
+          await continue2FA.click({ force: true }).catch(() => {});
         } else {
           await page.keyboard.press('Enter').catch(() => {});
         }
         await safeWait(page, 6000);
       }
+    } else if (page.url().includes('remember_browser')) {
+      await safeWait(page, 3000);
     }
   }
 
@@ -438,6 +444,10 @@ async function ensureFacebookAuthenticated(browser, page, accountData, profileId
   await dismissFacebookPopups(page);
   try {
     const trustBtn = page.locator(
+      'div[role="button"]:has-text("Trust this device"):visible, ' +
+      'button:has-text("Trust this device"):visible, ' +
+      'div[role="button"]:has-text("Tin cậy thiết bị"):visible, ' +
+      'button:has-text("Tin cậy thiết bị"):visible, ' +
       'div[role="button"]:has-text("Continue"):visible, ' +
       'div[role="button"]:has-text("Tiếp tục"):visible, ' +
       'button:has-text("Save Browser"):visible, ' +

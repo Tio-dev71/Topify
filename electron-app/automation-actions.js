@@ -27,7 +27,7 @@ function loadCommentHistory() {
       const raw = fs.readFileSync(COMMENT_HISTORY_FILE, 'utf8');
       return JSON.parse(raw) || {};
     }
-  } catch (e) {}
+  } catch (e) { }
   return {};
 }
 
@@ -55,7 +55,7 @@ function markProfileCommented(profileId, postUrl) {
     } else {
       fs.writeFileSync(COMMENT_HISTORY_FILE, JSON.stringify(history), 'utf8');
     }
-  } catch (e) {}
+  } catch (e) { }
 }
 
 
@@ -121,17 +121,17 @@ function isSinglePostUrl(url) {
   if (!url) return false;
   const lower = url.toLowerCase();
   return lower.includes('/posts/') ||
-         lower.includes('/permalink.php') ||
-         lower.includes('/videos/') ||
-         lower.includes('/watch') ||
-         lower.includes('/reel/') ||
-         lower.includes('/share/p/') ||
-         lower.includes('/share/r/') ||
-         lower.includes('/share/v/') ||
-         lower.includes('fb.watch') ||
-         lower.includes('fbid=') ||
-         lower.includes('/photo') ||
-         lower.includes('/story.php');
+    lower.includes('/permalink.php') ||
+    lower.includes('/videos/') ||
+    lower.includes('/watch') ||
+    lower.includes('/reel/') ||
+    lower.includes('/share/p/') ||
+    lower.includes('/share/r/') ||
+    lower.includes('/share/v/') ||
+    lower.includes('fb.watch') ||
+    lower.includes('fbid=') ||
+    lower.includes('/photo') ||
+    lower.includes('/story.php');
 }
 
 // AI Comment Generator (Priority: Server 9Router AI Gateway -> Local API Keys -> Fallback)
@@ -204,7 +204,7 @@ Nội dung bài viết: "${postContent}"`;
       if (deepseekKey) {
         const res = await fetch('https://api.deepseek.com/chat/completions', {
           method: 'POST',
-          headers: { 
+          headers: {
             'Content-Type': 'application/json',
             'Authorization': `Bearer ${deepseekKey}`
           },
@@ -227,7 +227,7 @@ Nội dung bài viết: "${postContent}"`;
       if (openaiKey) {
         const res = await fetch('https://api.openai.com/v1/chat/completions', {
           method: 'POST',
-          headers: { 
+          headers: {
             'Content-Type': 'application/json',
             'Authorization': `Bearer ${openaiKey}`
           },
@@ -260,7 +260,7 @@ async function logHistory(profileId, actionType, link, message) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ profileId, actionType, link, message })
     });
-  } catch(e) {
+  } catch (e) {
     console.log('Failed to save log to DB', e.message);
   }
 }
@@ -308,13 +308,13 @@ async function randomInteract(page, config, profileId, chance = 0.3) {
         const rect = el.getBoundingClientRect();
         if (rect.height < 25 || rect.width < 25) return false; // Lọc các nút Thích nhỏ trong comment
         if (el.closest('[data-topify-liked="true"]')) return false;
-        
+
         // Lọc menu header/sidebar
         if (el.closest('[role="banner"], [role="navigation"], [role="complementary"]')) return false;
-        
+
         // Lọc phần bình luận
         if (el.closest('div[aria-label*="Bình luận của"], div[aria-label*="Comment by"]')) return false;
-        
+
         const aria = (el.getAttribute('aria-label') || '').toLowerCase().trim();
         const text = (el.innerText || '').toLowerCase().trim();
         if (aria === 'thích' || aria === 'like' || aria === 'bày tỏ cảm xúc' || aria === 'thích bài viết' || aria === 'react') return true;
@@ -324,10 +324,10 @@ async function randomInteract(page, config, profileId, chance = 0.3) {
       if (validLikes.length > 0) {
         // Lấy nút gần màn hình hiển thị nhất hoặc nút đầu tiên
         const target = validLikes.find(el => {
-            const rect = el.getBoundingClientRect();
-            return rect.top > 0 && rect.top < window.innerHeight;
+          const rect = el.getBoundingClientRect();
+          return rect.top > 0 && rect.top < window.innerHeight;
         }) || validLikes[0];
-        
+
         const container = target.closest('div[role="article"], div[data-pagelet^="FeedUnit"]') || target;
         if (container) container.setAttribute('data-topify-liked', 'true');
         target.scrollIntoView({ behavior: 'smooth', block: 'center' });
@@ -342,13 +342,13 @@ async function randomInteract(page, config, profileId, chance = 0.3) {
         await likeEl.hover();
         await safeWait(page, 100 + Math.random() * 200);
         await likeEl.click();
-      } catch (e) {}
+      } catch (e) { }
     }
     await likeHandle.dispose();
     await safeWait(page, 2000);
   } else if ((config.comments && config.comments.length > 0) || config.useAiComment) {
     console.log('Commenting on a post/reel');
-    
+
     const commentResult = await safePageEvaluateHandle(page, () => {
       if (!window._topifyCommented) window._topifyCommented = new Set();
       function isRendered(el) {
@@ -358,29 +358,29 @@ async function randomInteract(page, config, profileId, chance = 0.3) {
         const rect = el.getBoundingClientRect();
         return rect.width > 0 && rect.height > 0;
       }
-      
+
       let allBtns = Array.from(document.querySelectorAll('[role="button"]'));
       let validComments = allBtns.filter(el => {
         if (!isRendered(el)) return false;
         const rect = el.getBoundingClientRect();
         if (rect.height < 25 || rect.width < 25) return false;
-        
+
         if (el.closest('[data-topify-commented="true"]')) return false;
         if (el.closest('[role="banner"], [role="navigation"], [role="complementary"]')) return false;
         if (el.closest('div[aria-label*="Bình luận của"], div[aria-label*="Comment by"]')) return false;
-        
+
         let text = (el.innerText || '').toLowerCase().trim();
         let aria = (el.getAttribute('aria-label') || '').toLowerCase().trim();
-        
+
         if (aria === 'bình luận' || aria === 'comment' || aria === 'viết bình luận' || aria === 'leave a comment') return true;
         if ((text === 'bình luận' || text === 'comment') && el.children.length < 5) return true;
-        
+
         return false;
       });
-      
+
       let commentBtn = validComments.find(el => {
-          const rect = el.getBoundingClientRect();
-          return rect.top > 0 && rect.top < window.innerHeight;
+        const rect = el.getBoundingClientRect();
+        return rect.top > 0 && rect.top < window.innerHeight;
       }) || validComments[0] || null;
 
       let text = '';
@@ -389,8 +389,8 @@ async function randomInteract(page, config, profileId, chance = 0.3) {
           let container = commentBtn.closest('div[role="article"], div[data-pagelet^="FeedUnit"], div[data-pagelet^="GroupFeed"], div[aria-posinset]');
           if (!container) {
             container = commentBtn;
-            for(let i=0; i<8; i++) {
-              if(container.parentElement) container = container.parentElement;
+            for (let i = 0; i < 8; i++) {
+              if (container.parentElement) container = container.parentElement;
             }
           }
 
@@ -411,8 +411,8 @@ async function randomInteract(page, config, profileId, chance = 0.3) {
               text = longestText;
             }
           }
-        } catch(e) {}
-        
+        } catch (e) { }
+
         if (text && window._topifyCommented.has(text)) return { element: null, postText: '' };
         if (text) window._topifyCommented.add(text);
 
@@ -426,7 +426,7 @@ async function randomInteract(page, config, profileId, chance = 0.3) {
     const commentData = await commentResult.jsonValue();
     const commentElHandle = await commentResult.evaluateHandle(r => r.element);
     const commentEl = commentElHandle.asElement();
-    
+
     let clicked = false;
     let postText = commentData?.postText || '';
 
@@ -436,19 +436,19 @@ async function randomInteract(page, config, profileId, chance = 0.3) {
         await safeWait(page, 100 + Math.random() * 200);
         await commentEl.click();
         clicked = true;
-      } catch (e) {}
+      } catch (e) { }
     }
-    
+
     await commentElHandle.dispose();
     await commentResult.dispose();
 
     if (clicked) {
       await safeWait(page, 3000);
 
-      let finalComment = (config.comments && config.comments.length > 0) 
-          ? config.comments[Math.floor(Math.random() * config.comments.length)]
-          : 'Hay quá ạ!';
-          
+      let finalComment = (config.comments && config.comments.length > 0)
+        ? config.comments[Math.floor(Math.random() * config.comments.length)]
+        : 'Hay quá ạ!';
+
       try {
         if (config.useAiComment && postText && postText.trim().length > 10) {
           console.log('Generating AI comment for: ' + postText.substring(0, 30).replace(/\n/g, ' ') + '...');
@@ -511,7 +511,7 @@ async function taskFbFarmReels(page, config, profileId) {
         await reelEl.hover();
         await safeWait(page, 100);
         await reelEl.click();
-      } catch (e) {}
+      } catch (e) { }
     }
     await reelHandle.dispose();
     await safeWait(page, 5000);
@@ -565,7 +565,7 @@ async function taskFbFarmReels(page, config, profileId) {
         await safeWait(page, 100);
         await reelEl.click();
         clicked = true;
-      } catch (e) {}
+      } catch (e) { }
     }
     await reelHandle.dispose();
 
@@ -586,7 +586,7 @@ async function taskFbAutoInteract(page, config, profileId) {
   // Nếu người dùng paste link bài đăng cụ thể, chạy tương tác trực tiếp vào bài viết đó
   if (targetUrl && isSinglePostUrl(targetUrl)) {
     console.log(`[AutoInteract] Phát hiện link bài đăng cụ thể: ${targetUrl}. Chuyển sang thực hiện tương tác trực tiếp bài viết...`);
-    
+
     // 1. Thích bài viết
     try {
       await taskFbBuffPost(page, {
@@ -634,7 +634,7 @@ async function taskFbAutoInteract(page, config, profileId) {
 async function taskFbAddFriendsGroup(page, config, profileId) {
   let url = config.targetUrl;
   if (!url) throw new Error('Vui lòng nhập Link Group Facebook!');
-  
+
   if (/^\d+$/.test(url.trim())) {
     url = `https://www.facebook.com/groups/${url.trim()}`;
   } else if (!url.includes('facebook.com') && !url.includes('fb.com')) {
@@ -661,7 +661,7 @@ async function taskFbAddFriendsGroup(page, config, profileId) {
     }
     return null;
   });
-  
+
   const joinEl = joinHandle.asElement();
   let joined = false;
   if (joinEl) {
@@ -670,7 +670,7 @@ async function taskFbAddFriendsGroup(page, config, profileId) {
       await safeWait(page, 100);
       await joinEl.click();
       joined = true;
-    } catch(e) {}
+    } catch (e) { }
   }
   await joinHandle.dispose();
   if (joined) {
@@ -706,13 +706,13 @@ async function taskFbAddFriendsGroup(page, config, profileId) {
 
       if (isValid) {
         try {
-          await btn.scrollIntoViewIfNeeded().catch(() => {});
+          await btn.scrollIntoViewIfNeeded().catch(() => { });
           await btn.click({ timeout: 2000 });
           addedCount++;
           clickedInThisPass = true;
           console.log(`Sent friend request ${addedCount}/${config.actionCount}`);
           await safeWait(page, 3000 + Math.random() * 5000);
-        } catch (e) {}
+        } catch (e) { }
       }
     }
 
@@ -729,7 +729,7 @@ async function taskFbAddFriendsGroup(page, config, profileId) {
 async function taskFbInviteToGroup(page, config, profileId) {
   let url = config.targetUrl;
   if (!url) throw new Error('Vui lòng nhập Link Group Facebook!');
-  
+
   if (/^\d+$/.test(url.trim())) url = `https://www.facebook.com/groups/${url.trim()}`;
   else if (!url.includes('facebook.com') && !url.includes('fb.com')) url = `https://www.facebook.com/groups/${url.trim()}`;
 
@@ -757,7 +757,7 @@ async function taskFbInviteToGroup(page, config, profileId) {
       await safeWait(page, 100);
       await joinEl.click();
       joined = true;
-    } catch(e) {}
+    } catch (e) { }
   }
   await joinHandle.dispose();
   if (joined) {
@@ -791,7 +791,7 @@ async function taskFbInviteToGroup(page, config, profileId) {
       await safeWait(page, 100);
       await inviteEl.click();
       opened = true;
-    } catch(e) {}
+    } catch (e) { }
   }
   await inviteHandle.dispose();
 
@@ -816,7 +816,7 @@ async function taskFbInviteToGroup(page, config, profileId) {
         await subEl.hover();
         await safeWait(page, 100);
         await subEl.click();
-      } catch(e) {}
+      } catch (e) { }
     }
     await subBtnHandle.dispose();
     await safeWait(page, 3000);
@@ -849,7 +849,7 @@ async function taskFbInviteToGroup(page, config, profileId) {
 
         if (canCheck) {
           try {
-            await cb.scrollIntoViewIfNeeded().catch(() => {});
+            await cb.scrollIntoViewIfNeeded().catch(() => { });
             await cb.click({ timeout: 2000 });
             invitedCount++;
             clickedInThisPass = true;
@@ -886,7 +886,7 @@ async function taskFbInviteToGroup(page, config, profileId) {
         await safeWait(page, 100);
         await sendEl.click();
         sent = true;
-      } catch(e) {}
+      } catch (e) { }
     }
     await sendBtnHandle.dispose();
 
@@ -906,7 +906,7 @@ async function taskFbBuffPost(page, config, profileId) {
   if (config.checkStop && config.checkStop()) throw new Error('Task stopped by user');
   ensurePageAlive(page);
   console.log(`[BuffPost] Điều hướng đến: ${config.targetUrl}`);
-  
+
   // Điều hướng có retry an toàn
   const navTarget = async () => {
     await page.goto(config.targetUrl, { waitUntil: 'domcontentloaded', timeout: 35000 });
@@ -934,7 +934,7 @@ async function taskFbBuffPost(page, config, profileId) {
     }
     const main = document.querySelector('[role="main"]');
     return Boolean(main && main.querySelectorAll('[role="button"]').length > 0);
-  }, { timeout: 6000 }).catch(() => {});
+  }, { timeout: 6000 }).catch(() => { });
 
   // Kiểm tra nếu bị redirect sang trang đăng nhập hoặc checkpoint
   const currentUrl = page.url();
@@ -962,7 +962,7 @@ async function taskFbBuffPost(page, config, profileId) {
   await safePageEvaluate(page, () => {
     const videos = document.querySelectorAll('video');
     videos.forEach(v => {
-      try { v.pause(); } catch(e) {}
+      try { v.pause(); } catch (e) { }
     });
   });
 
@@ -979,7 +979,7 @@ async function taskFbBuffPost(page, config, profileId) {
           btn.click();
         }
       }
-      
+
       const spans = Array.from(document.querySelectorAll('span'));
       for (const span of spans) {
         const text = (span.innerText || '').trim();
@@ -987,7 +987,7 @@ async function taskFbBuffPost(page, config, profileId) {
           if (span.getBoundingClientRect().width > 0) span.click();
         }
       }
-    } catch(e) {}
+    } catch (e) { }
   });
   await safeWait(page, 2000);
 
@@ -1078,10 +1078,10 @@ async function taskFbBuffPost(page, config, profileId) {
 
   // Xác định các hành động cần thực hiện
   // Mặc định (task 'Auto Comment & Like' không truyền buffActionType) => luôn Like + Comment
-  const shouldComment = config.buffActionType === 'COMMENT' || 
-                        config.buffActionType === 'BOTH' || 
-                        config.buffActionType === 'ALL' ||
-                        (!config.buffActionType);
+  const shouldComment = config.buffActionType === 'COMMENT' ||
+    config.buffActionType === 'BOTH' ||
+    config.buffActionType === 'ALL' ||
+    (!config.buffActionType);
   const shouldLike = config.buffActionType === 'LIKE' || config.buffActionType === 'BOTH' || config.buffActionType === 'ALL' || (!config.buffActionType);
   const shouldShare = config.buffActionType === 'SHARE' || config.buffActionType === 'ALL';
 
@@ -1096,7 +1096,7 @@ async function taskFbBuffPost(page, config, profileId) {
   if (shouldLike) {
     ensurePageAlive(page);
     console.log('[Buff LIKE] Đang tìm nút Thích của bài viết chính (loại trừ bình luận)...');
-    
+
     let likeResult = { success: false, reason: 'NOT_FOUND' };
     let consecutiveBottomCount = 0;
     for (let attempt = 0; attempt < 8; attempt++) {
@@ -1128,14 +1128,19 @@ async function taskFbBuffPost(page, config, profileId) {
           ? [activeDialog]
           : [document.querySelector('[role="main"]'), document.body].filter(Boolean);
 
-        // Hàm kiểm tra chuẩn xác: loại trừ nút like nhỏ của bình luận
+        // Hàm kiểm tra chuẩn xác: loại trừ nút like nhỏ của bình luận (KHÔNG loại trừ bài viết chính mang nhãn "Bài viết của ..." / "Post by ...")
         const isCommentDescendant = (el) => {
           if (!el) return false;
           if (el.closest('ul') || el.closest('li') || el.closest('form')) return true;
           const commentArt = el.closest('div[role="article"]');
           if (commentArt) {
             const artAria = (commentArt.getAttribute('aria-label') || '').toLowerCase();
-            if (artAria.includes('bình luận') || artAria.includes('comment') || artAria.includes('của ') || artAria.includes('by ') || artAria.includes('phản hồi') || artAria.includes('reply')) {
+            if (
+              artAria.includes('bình luận') ||
+              artAria.includes('comment') ||
+              artAria.includes('phản hồi') ||
+              artAria.includes('reply')
+            ) {
               return true;
             }
           }
@@ -1148,8 +1153,8 @@ async function taskFbBuffPost(page, config, profileId) {
 
         const isReactionsSummaryBtn = (aria, text) => {
           return aria.includes('xem ai') || aria.includes('xem những') || aria.includes('see who') ||
-                 aria.includes('tất cả cảm xúc') || aria.includes('all reactions') ||
-                 aria.includes('người đã bày tỏ') || aria.includes('people reacted');
+            aria.includes('tất cả cảm xúc') || aria.includes('all reactions') ||
+            aria.includes('người đã bày tỏ') || aria.includes('people reacted');
         };
 
         let targetLikeBtn = null;
@@ -1160,27 +1165,29 @@ async function taskFbBuffPost(page, config, profileId) {
           targetLikeBtn = btns.find(b => {
             if (isCommentDescendant(b)) return false;
             const text = (b.innerText || '').toLowerCase().trim();
-            const aria = (b.getAttribute('aria-label') || '').toLowerCase().trim();
+            const ownAria = (b.getAttribute('aria-label') || '').toLowerCase().trim();
+            const childAriaEl = ownAria ? null : b.querySelector('[aria-label]');
+            const aria = ownAria || (childAriaEl ? (childAriaEl.getAttribute('aria-label') || '').toLowerCase().trim() : '');
             if (isReactionsSummaryBtn(aria, text)) return false;
 
             const isLikeText = text === 'thích' || text === 'like' || text === 'đã thích' ||
-                               text.startsWith('thích') || text.startsWith('like');
+              text.startsWith('thích') || text.startsWith('like');
             const isLikeAria = aria === 'thích' || aria === 'like' ||
-                               aria === 'bày tỏ cảm xúc' || aria === 'react' ||
-                               aria === 'thích bài viết' || aria === 'like post' ||
-                               aria.includes('gỡ bày tỏ cảm xúc') || aria.includes('bỏ thích') ||
-                               aria.includes('unlike') || aria.includes('remove like') ||
-                               aria.includes('remove reaction') || aria.includes('thay đổi cảm xúc') ||
-                               aria.includes('change reaction') ||
-                               aria.startsWith('gỡ ') || aria.startsWith('remove ') ||
-                               aria.startsWith('thích') || aria.startsWith('like');
+              aria === 'bày tỏ cảm xúc' || aria === 'react' || aria.startsWith('react') ||
+              aria === 'thích bài viết' || aria === 'like post' ||
+              aria.includes('gỡ bày tỏ cảm xúc') || aria.includes('bỏ thích') ||
+              aria.includes('unlike') || aria.includes('remove like') ||
+              aria.includes('remove reaction') || aria.includes('thay đổi cảm xúc') ||
+              aria.includes('change reaction') ||
+              aria.startsWith('gỡ ') || aria.startsWith('remove ') ||
+              aria.startsWith('thích') || aria.startsWith('like');
 
             return (isLikeText || isLikeAria) &&
-                   !aria.includes('thích trang') && !aria.includes('like page') &&
-                   !text.includes('thích trang') && !text.includes('like page') &&
-                   !aria.includes('chia sẻ') && !aria.includes('share') && !text.includes('chia sẻ') &&
-                   !aria.includes('bình luận') && !aria.includes('comment') && !text.includes('bình luận') &&
-                   !aria.includes('phản hồi') && !aria.includes('reply');
+              !aria.includes('thích trang') && !aria.includes('like page') &&
+              !text.includes('thích trang') && !text.includes('like page') &&
+              !aria.includes('chia sẻ') && !aria.includes('share') && !text.includes('chia sẻ') &&
+              !aria.includes('bình luận') && !aria.includes('comment') && !text.includes('bình luận') &&
+              !aria.includes('phản hồi') && !aria.includes('reply');
           });
         }
 
@@ -1296,7 +1303,7 @@ async function taskFbBuffPost(page, config, profileId) {
           if (clickedReaction) {
             await safeWait(page, 1500);
           }
-        } catch (e) {}
+        } catch (e) { }
 
         isNowLiked = await checkNowLiked();
         if (isNowLiked || clickedReaction) {
@@ -1423,7 +1430,7 @@ async function taskFbBuffPost(page, config, profileId) {
               }
               return '';
             });
-          } catch (e) {}
+          } catch (e) { }
 
           // Nếu DOM không bóc tách được chữ sạch hoặc quá ngắn -> ưu tiên dùng config.postContent đã quét từ API
           const isGarbage = !postText || postText.trim().length < 15 ||
@@ -1454,243 +1461,243 @@ async function taskFbBuffPost(page, config, profileId) {
           console.log('[Buff COMMENT] Không trích xuất được văn bản bài viết rõ ràng, sử dụng câu bình luận mẫu an toàn.');
         }
 
-    // Bước 2.1: Kiểm tra xem ô nhập bình luận đã hiển thị sẵn trong bài viết mở chưa; nếu chưa thì nhấp nút "Bình luận"
-    const hasExistingBox = await safePageEvaluate(page, () => {
-      const dialogs = Array.from(document.querySelectorAll('div[role="dialog"]')).filter(d => {
-        const style = window.getComputedStyle(d);
-        if (style.display === 'none' || style.visibility === 'hidden') return false;
-        if (d.getAttribute('aria-hidden') === 'true') return false;
-        const r = d.getBoundingClientRect();
-        return r.width >= 350 && r.height >= 300;
-      });
-      const root = dialogs.length > 0 ? dialogs[dialogs.length - 1] : (document.querySelector('[role="main"]') || document.body);
-      const boxes = Array.from(root.querySelectorAll('[contenteditable="true"]'));
-      return boxes.some(b => {
-        const rect = b.getBoundingClientRect();
-        const label = (b.getAttribute('aria-label') || b.getAttribute('aria-placeholder') || '').toLowerCase();
-        return rect.height > 0 && rect.width > 0 && !label.includes('tìm kiếm') && !label.includes('search') && !label.includes('trả lời') && !label.includes('reply');
-      });
-    }).catch(() => false);
-
-    if (!hasExistingBox) {
-      console.log('[Buff COMMENT] Đang tìm nút mở bình luận bài viết...');
-      const cmtBtnMarked = await safePageEvaluate(page, () => {
-        document.querySelectorAll('[data-topify-open-cmt]').forEach(el => el.removeAttribute('data-topify-open-cmt'));
-        const isCommentDescendant = (el) => {
-          if (!el) return false;
-          if (el.closest('ul') || el.closest('li') || el.closest('form')) return true;
-          const rect = el.getBoundingClientRect();
-          if (rect.width <= 0 || rect.height <= 0) return true;
-          if (rect.height < 20 || rect.width < 24) return true;
-          return false;
-        };
-
-        const dialogs = Array.from(document.querySelectorAll('div[role="dialog"]')).filter(d => {
-          const style = window.getComputedStyle(d);
-          if (style.display === 'none' || style.visibility === 'hidden') return false;
-          if (d.getAttribute('aria-hidden') === 'true') return false;
-          const r = d.getBoundingClientRect();
-          return r.width >= 350 && r.height >= 300;
-        });
-        const activeDialog = dialogs.length > 0 ? dialogs[dialogs.length - 1] : null;
-        const roots = activeDialog ? [activeDialog] : [document.querySelector('[role="main"]'), document.body].filter(Boolean);
-
-        for (const r of roots) {
-          const btns = Array.from(r.querySelectorAll('[role="button"]'));
-          const commentBtn = btns.find(b => {
-            if (isCommentDescendant(b)) return false;
-            const aria = (b.getAttribute('aria-label') || '').toLowerCase().trim();
-            const text = (b.innerText || '').toLowerCase().trim();
-            if ((aria.includes('bình luận') || aria.includes('comment')) && !aria.includes('thích') && !aria.includes('chia sẻ')) return true;
-            if ((text === 'bình luận' || text === 'comment') && b.children.length < 5) return true;
-            return false;
+        // Bước 2.1: Kiểm tra xem ô nhập bình luận đã hiển thị sẵn trong bài viết mở chưa; nếu chưa thì nhấp nút "Bình luận"
+        const hasExistingBox = await safePageEvaluate(page, () => {
+          const dialogs = Array.from(document.querySelectorAll('div[role="dialog"]')).filter(d => {
+            const style = window.getComputedStyle(d);
+            if (style.display === 'none' || style.visibility === 'hidden') return false;
+            if (d.getAttribute('aria-hidden') === 'true') return false;
+            const r = d.getBoundingClientRect();
+            return r.width >= 350 && r.height >= 300;
           });
-
-          if (commentBtn) {
-            commentBtn.scrollIntoView({ behavior: 'instant', block: 'center' });
-            commentBtn.setAttribute('data-topify-open-cmt', '1');
-            return true;
-          }
-        }
-        return false;
-      });
-
-      if (cmtBtnMarked) {
-        await page.locator('[data-topify-open-cmt="1"]').first().click({ timeout: 4000 }).catch(() => {});
-        await safeWait(page, 1500);
-      }
-    }
-    
-    // Bước 2.2: Tìm ô nhập bình luận và focus bằng Playwright native click (chỉ trong bài viết đang mở)
-    let textBoxFocused = false;
-    for (let attempt = 0; attempt < 5 && !textBoxFocused; attempt++) {
-      const found = await safePageEvaluate(page, async () => {
-        document.querySelectorAll('[data-topify-cbox]').forEach(el => el.removeAttribute('data-topify-cbox'));
-        const dialogs = Array.from(document.querySelectorAll('div[role="dialog"]')).filter(d => {
-          const style = window.getComputedStyle(d);
-          if (style.display === 'none' || style.visibility === 'hidden') return false;
-          if (d.getAttribute('aria-hidden') === 'true') return false;
-          const r = d.getBoundingClientRect();
-          return r.width >= 350 && r.height >= 300;
-        });
-        const activeDialog = dialogs.length > 0 ? dialogs[dialogs.length - 1] : null;
-        const roots = activeDialog ? [activeDialog] : [document.querySelector('[role="main"]'), document.body].filter(Boolean);
-
-        const boxSet = new Set();
-        for (const r of roots) r.querySelectorAll('[contenteditable="true"]').forEach(b => boxSet.add(b));
-        const boxes = Array.from(boxSet).filter(b => {
-          const rect = b.getBoundingClientRect();
-          const label = (b.getAttribute('aria-label') || b.getAttribute('aria-placeholder') || '').toLowerCase();
-          return rect.height > 0 && rect.width > 0 && !label.includes('tìm kiếm') && !label.includes('search');
-        });
-        const isCommentBox = (b) => {
-          const label = (b.getAttribute('aria-label') || b.getAttribute('aria-placeholder') || b.innerText || '').toLowerCase();
-          return (label.includes('bình luận') || label.includes('comment') || label.includes('viết bình luận')) && 
-                 !label.includes('trả lời') && !label.includes('reply');
-        };
-        const box = boxes.find(isCommentBox) || boxes[0];
-        if (!box) return false;
-        box.scrollIntoView({ behavior: 'instant', block: 'center' });
-        box.setAttribute('data-topify-cbox', '1');
-        return true;
-      });
-
-      if (found) {
-        try {
-          const cbox = page.locator('[data-topify-cbox="1"]').first();
-          await cbox.click({ timeout: 4000 });
-          await cbox.focus();
-          textBoxFocused = true;
-        } catch (e) {
-          textBoxFocused = await safePageEvaluate(page, () => {
-            const el = document.querySelector('[data-topify-cbox="1"]');
-            if (!el) return false;
-            el.focus();
-            el.click();
-            return true;
-          });
-        }
-      } else {
-        await scrollPostContainer(400);
-        await safeWait(page, 900);
-      }
-    }
-
-    if (!textBoxFocused) {
-      console.warn('[Buff COMMENT] Không tìm thấy ô nhập bình luận hoặc không thể click vào ô bình luận.');
-    } else {
-      await safeWait(page, 400);
-
-      // Xóa chữ nháp cũ nếu có
-      await page.keyboard.press(process.platform === 'darwin' ? 'Meta+A' : 'Control+A');
-      await page.keyboard.press('Backspace');
-      await safeWait(page, 200);
-
-      console.log(`[Buff COMMENT] Đang gõ nội dung bình luận: "${finalComment}"`);
-      await humanType(page, finalComment);
-      await safeWait(page, 1000);
-      
-      // Bước 2.3: Gửi bình luận (chỉ tìm nút Gửi ngay trong form/khung nhập của cbox, tuyệt đối không leo ra tới modal/bài viết)
-      const sendBtnMarked = await safePageEvaluate(page, () => {
-        document.querySelectorAll('[data-topify-send-btn]').forEach(el => el.removeAttribute('data-topify-send-btn'));
-        const cbox = document.querySelector('[data-topify-cbox="1"]');
-        if (!cbox) return false;
-
-        const cboxRect = cbox.getBoundingClientRect();
-        const form = cbox.closest('form');
-        const scopes = [];
-        if (form) {
-          scopes.push(form);
-        } else {
-          let container = cbox.parentElement;
-          for (let i = 0; i < 3 && container && container !== document.body; i++) {
-            const role = container.getAttribute('role');
-            if (role === 'dialog' || role === 'article' || role === 'main') break;
-            scopes.push(container);
-            container = container.parentElement;
-          }
-        }
-
-        for (const scope of scopes) {
-          const btns = Array.from(scope.querySelectorAll('[role="button"], button'));
-          const sendBtn = btns.find(b => {
-            if (b.getAttribute('aria-disabled') === 'true' || b.hasAttribute('disabled')) return false;
+          const root = dialogs.length > 0 ? dialogs[dialogs.length - 1] : (document.querySelector('[role="main"]') || document.body);
+          const boxes = Array.from(root.querySelectorAll('[contenteditable="true"]'));
+          return boxes.some(b => {
             const rect = b.getBoundingClientRect();
-            if (rect.height <= 0 || rect.width <= 0) return false;
-            // Nút gửi phải nằm cùng khu vực với ô nhập bình luận (không thể nằm phía trên bài viết)
-            if (rect.top < cboxRect.top - 50) return false;
+            const label = (b.getAttribute('aria-label') || b.getAttribute('aria-placeholder') || '').toLowerCase();
+            return rect.height > 0 && rect.width > 0 && !label.includes('tìm kiếm') && !label.includes('search') && !label.includes('trả lời') && !label.includes('reply');
+          });
+        }).catch(() => false);
 
-            const aria = (b.getAttribute('aria-label') || '').toLowerCase().trim();
-            if (aria.includes('avatar') || aria.includes('dán') || aria.includes('sticker') ||
-                aria.includes('biểu tượng') || aria.includes('emoji') || aria.includes('ảnh') ||
-                aria.includes('tệp') || aria.includes('file') || aria.includes('gif')) {
+        if (!hasExistingBox) {
+          console.log('[Buff COMMENT] Đang tìm nút mở bình luận bài viết...');
+          const cmtBtnMarked = await safePageEvaluate(page, () => {
+            document.querySelectorAll('[data-topify-open-cmt]').forEach(el => el.removeAttribute('data-topify-open-cmt'));
+            const isCommentDescendant = (el) => {
+              if (!el) return false;
+              if (el.closest('ul') || el.closest('li') || el.closest('form')) return true;
+              const rect = el.getBoundingClientRect();
+              if (rect.width <= 0 || rect.height <= 0) return true;
+              if (rect.height < 20 || rect.width < 24) return true;
               return false;
-            }
-            if (aria === 'bình luận' || aria === 'comment' || aria === 'đăng' || aria === 'post' ||
-                aria === 'gửi' || aria === 'send' || aria.includes('nhấn enter') || aria.includes('gửi bình luận')) {
-              return true;
+            };
+
+            const dialogs = Array.from(document.querySelectorAll('div[role="dialog"]')).filter(d => {
+              const style = window.getComputedStyle(d);
+              if (style.display === 'none' || style.visibility === 'hidden') return false;
+              if (d.getAttribute('aria-hidden') === 'true') return false;
+              const r = d.getBoundingClientRect();
+              return r.width >= 350 && r.height >= 300;
+            });
+            const activeDialog = dialogs.length > 0 ? dialogs[dialogs.length - 1] : null;
+            const roots = activeDialog ? [activeDialog] : [document.querySelector('[role="main"]'), document.body].filter(Boolean);
+
+            for (const r of roots) {
+              const btns = Array.from(r.querySelectorAll('[role="button"]'));
+              const commentBtn = btns.find(b => {
+                if (isCommentDescendant(b)) return false;
+                const aria = (b.getAttribute('aria-label') || '').toLowerCase().trim();
+                const text = (b.innerText || '').toLowerCase().trim();
+                if ((aria.includes('bình luận') || aria.includes('comment')) && !aria.includes('thích') && !aria.includes('chia sẻ')) return true;
+                if ((text === 'bình luận' || text === 'comment') && b.children.length < 5) return true;
+                return false;
+              });
+
+              if (commentBtn) {
+                commentBtn.scrollIntoView({ behavior: 'instant', block: 'center' });
+                commentBtn.setAttribute('data-topify-open-cmt', '1');
+                return true;
+              }
             }
             return false;
           });
 
-          if (sendBtn) {
-            sendBtn.setAttribute('data-topify-send-btn', '1');
-            return true;
+          if (cmtBtnMarked) {
+            await page.locator('[data-topify-open-cmt="1"]').first().click({ timeout: 4000 }).catch(() => { });
+            await safeWait(page, 1500);
           }
         }
-        return false;
-      });
 
-      if (sendBtnMarked) {
-        try {
-          await page.locator('[data-topify-send-btn="1"]').first().click({ timeout: 3000 });
-        } catch (e) {
-          await page.keyboard.press('Enter');
+        // Bước 2.2: Tìm ô nhập bình luận và focus bằng Playwright native click (chỉ trong bài viết đang mở)
+        let textBoxFocused = false;
+        for (let attempt = 0; attempt < 5 && !textBoxFocused; attempt++) {
+          const found = await safePageEvaluate(page, async () => {
+            document.querySelectorAll('[data-topify-cbox]').forEach(el => el.removeAttribute('data-topify-cbox'));
+            const dialogs = Array.from(document.querySelectorAll('div[role="dialog"]')).filter(d => {
+              const style = window.getComputedStyle(d);
+              if (style.display === 'none' || style.visibility === 'hidden') return false;
+              if (d.getAttribute('aria-hidden') === 'true') return false;
+              const r = d.getBoundingClientRect();
+              return r.width >= 350 && r.height >= 300;
+            });
+            const activeDialog = dialogs.length > 0 ? dialogs[dialogs.length - 1] : null;
+            const roots = activeDialog ? [activeDialog] : [document.querySelector('[role="main"]'), document.body].filter(Boolean);
+
+            const boxSet = new Set();
+            for (const r of roots) r.querySelectorAll('[contenteditable="true"]').forEach(b => boxSet.add(b));
+            const boxes = Array.from(boxSet).filter(b => {
+              const rect = b.getBoundingClientRect();
+              const label = (b.getAttribute('aria-label') || b.getAttribute('aria-placeholder') || '').toLowerCase();
+              return rect.height > 0 && rect.width > 0 && !label.includes('tìm kiếm') && !label.includes('search');
+            });
+            const isCommentBox = (b) => {
+              const label = (b.getAttribute('aria-label') || b.getAttribute('aria-placeholder') || b.innerText || '').toLowerCase();
+              return (label.includes('bình luận') || label.includes('comment') || label.includes('viết bình luận')) &&
+                !label.includes('trả lời') && !label.includes('reply');
+            };
+            const box = boxes.find(isCommentBox) || boxes[0];
+            if (!box) return false;
+            box.scrollIntoView({ behavior: 'instant', block: 'center' });
+            box.setAttribute('data-topify-cbox', '1');
+            return true;
+          });
+
+          if (found) {
+            try {
+              const cbox = page.locator('[data-topify-cbox="1"]').first();
+              await cbox.click({ timeout: 4000 });
+              await cbox.focus();
+              textBoxFocused = true;
+            } catch (e) {
+              textBoxFocused = await safePageEvaluate(page, () => {
+                const el = document.querySelector('[data-topify-cbox="1"]');
+                if (!el) return false;
+                el.focus();
+                el.click();
+                return true;
+              });
+            }
+          } else {
+            await scrollPostContainer(400);
+            await safeWait(page, 900);
+          }
         }
-      } else {
-        await page.keyboard.press('Enter');
-      }
 
-      await safeWait(page, 2500);
-
-      // Bước 2.4: Xác minh bình luận đã gửi
-      const verifyComment = await safePageEvaluate(page, (commentText) => {
-        const dialogs = Array.from(document.querySelectorAll('div[role="dialog"]')).filter(d => {
-          const style = window.getComputedStyle(d);
-          if (style.display === 'none' || style.visibility === 'hidden') return false;
-          if (d.getAttribute('aria-hidden') === 'true') return false;
-          const r = d.getBoundingClientRect();
-          return r.width >= 350 && r.height >= 300;
-        });
-        const root = dialogs.length > 0 ? dialogs[dialogs.length - 1] : (document.querySelector('[role="main"]') || document.body);
-        const cbox = root.querySelector('[data-topify-cbox="1"]') || root.querySelector('div[contenteditable="true"][role="textbox"]');
-        const boxText = cbox ? (cbox.innerText || '').trim() : '';
-
-        // Nếu ô nhập rỗng hoặc đã không còn chứa chữ vừa gõ -> ĐÃ GỬI THÀNH CÔNG
-        const boxCleared = boxText === '' || !boxText.includes(commentText.substring(0, 10));
-
-        // Kiểm tra xem chữ có xuất hiện trong danh sách bình luận đã đăng
-        const articles = Array.from(root.querySelectorAll('div[role="article"], div[role="listitem"], ul li'));
-        const inFeed = articles.some(art => {
-          if (art.querySelector('[contenteditable="true"]')) return false;
-          return (art.innerText || '').includes(commentText);
-        });
-
-        return { sent: boxCleared || inFeed, boxText };
-      }, finalComment);
-
-        if (verifyComment.sent) {
-          markProfileCommented(profileId, config.targetUrl);
-          await logHistory(profileId, 'COMMENT', config.targetUrl, finalComment);
-          console.log('[Buff COMMENT] Đã đăng bình luận thành công trên Facebook!');
-          commentSuccess = true;
-          successCount++;
-          await safeWait(page, 1500);
+        if (!textBoxFocused) {
+          console.warn('[Buff COMMENT] Không tìm thấy ô nhập bình luận hoặc không thể click vào ô bình luận.');
         } else {
-          console.warn(`[Buff COMMENT] Bình luận chưa được gửi đi (ô nhập vẫn còn: "${verifyComment.boxText}").`);
+          await safeWait(page, 400);
+
+          // Xóa chữ nháp cũ nếu có
+          await page.keyboard.press(process.platform === 'darwin' ? 'Meta+A' : 'Control+A');
+          await page.keyboard.press('Backspace');
+          await safeWait(page, 200);
+
+          console.log(`[Buff COMMENT] Đang gõ nội dung bình luận: "${finalComment}"`);
+          await humanType(page, finalComment);
+          await safeWait(page, 1000);
+
+          // Bước 2.3: Gửi bình luận (chỉ tìm nút Gửi ngay trong form/khung nhập của cbox, tuyệt đối không leo ra tới modal/bài viết)
+          const sendBtnMarked = await safePageEvaluate(page, () => {
+            document.querySelectorAll('[data-topify-send-btn]').forEach(el => el.removeAttribute('data-topify-send-btn'));
+            const cbox = document.querySelector('[data-topify-cbox="1"]');
+            if (!cbox) return false;
+
+            const cboxRect = cbox.getBoundingClientRect();
+            const form = cbox.closest('form');
+            const scopes = [];
+            if (form) {
+              scopes.push(form);
+            } else {
+              let container = cbox.parentElement;
+              for (let i = 0; i < 3 && container && container !== document.body; i++) {
+                const role = container.getAttribute('role');
+                if (role === 'dialog' || role === 'article' || role === 'main') break;
+                scopes.push(container);
+                container = container.parentElement;
+              }
+            }
+
+            for (const scope of scopes) {
+              const btns = Array.from(scope.querySelectorAll('[role="button"], button'));
+              const sendBtn = btns.find(b => {
+                if (b.getAttribute('aria-disabled') === 'true' || b.hasAttribute('disabled')) return false;
+                const rect = b.getBoundingClientRect();
+                if (rect.height <= 0 || rect.width <= 0) return false;
+                // Nút gửi phải nằm cùng khu vực với ô nhập bình luận (không thể nằm phía trên bài viết)
+                if (rect.top < cboxRect.top - 50) return false;
+
+                const aria = (b.getAttribute('aria-label') || '').toLowerCase().trim();
+                if (aria.includes('avatar') || aria.includes('dán') || aria.includes('sticker') ||
+                  aria.includes('biểu tượng') || aria.includes('emoji') || aria.includes('ảnh') ||
+                  aria.includes('tệp') || aria.includes('file') || aria.includes('gif')) {
+                  return false;
+                }
+                if (aria === 'bình luận' || aria === 'comment' || aria === 'đăng' || aria === 'post' ||
+                  aria === 'gửi' || aria === 'send' || aria.includes('nhấn enter') || aria.includes('gửi bình luận')) {
+                  return true;
+                }
+                return false;
+              });
+
+              if (sendBtn) {
+                sendBtn.setAttribute('data-topify-send-btn', '1');
+                return true;
+              }
+            }
+            return false;
+          });
+
+          if (sendBtnMarked) {
+            try {
+              await page.locator('[data-topify-send-btn="1"]').first().click({ timeout: 3000 });
+            } catch (e) {
+              await page.keyboard.press('Enter');
+            }
+          } else {
+            await page.keyboard.press('Enter');
+          }
+
+          await safeWait(page, 2500);
+
+          // Bước 2.4: Xác minh bình luận đã gửi
+          const verifyComment = await safePageEvaluate(page, (commentText) => {
+            const dialogs = Array.from(document.querySelectorAll('div[role="dialog"]')).filter(d => {
+              const style = window.getComputedStyle(d);
+              if (style.display === 'none' || style.visibility === 'hidden') return false;
+              if (d.getAttribute('aria-hidden') === 'true') return false;
+              const r = d.getBoundingClientRect();
+              return r.width >= 350 && r.height >= 300;
+            });
+            const root = dialogs.length > 0 ? dialogs[dialogs.length - 1] : (document.querySelector('[role="main"]') || document.body);
+            const cbox = root.querySelector('[data-topify-cbox="1"]') || root.querySelector('div[contenteditable="true"][role="textbox"]');
+            const boxText = cbox ? (cbox.innerText || '').trim() : '';
+
+            // Nếu ô nhập rỗng hoặc đã không còn chứa chữ vừa gõ -> ĐÃ GỬI THÀNH CÔNG
+            const boxCleared = boxText === '' || !boxText.includes(commentText.substring(0, 10));
+
+            // Kiểm tra xem chữ có xuất hiện trong danh sách bình luận đã đăng
+            const articles = Array.from(root.querySelectorAll('div[role="article"], div[role="listitem"], ul li'));
+            const inFeed = articles.some(art => {
+              if (art.querySelector('[contenteditable="true"]')) return false;
+              return (art.innerText || '').includes(commentText);
+            });
+
+            return { sent: boxCleared || inFeed, boxText };
+          }, finalComment);
+
+          if (verifyComment.sent) {
+            markProfileCommented(profileId, config.targetUrl);
+            await logHistory(profileId, 'COMMENT', config.targetUrl, finalComment);
+            console.log('[Buff COMMENT] Đã đăng bình luận thành công trên Facebook!');
+            commentSuccess = true;
+            successCount++;
+            await safeWait(page, 1500);
+          } else {
+            console.warn(`[Buff COMMENT] Bình luận chưa được gửi đi (ô nhập vẫn còn: "${verifyComment.boxText}").`);
+          }
         }
       }
-    }
     }
   }
 
@@ -1698,7 +1705,7 @@ async function taskFbBuffPost(page, config, profileId) {
   if (shouldShare) {
     ensurePageAlive(page);
     console.log('[Buff SHARE] Bắt đầu chia sẻ bài viết...');
-    
+
     // Bước 3.1: Định vị và click nút "Chia sẻ" chính của bài viết bằng Playwright click
     let shareBtnMarked = false;
     for (let attempt = 0; attempt < 5 && !shareBtnMarked; attempt++) {
@@ -1733,7 +1740,7 @@ async function taskFbBuffPost(page, config, profileId) {
             const aria = (b.getAttribute('aria-label') || '').toLowerCase().trim();
             const text = (b.innerText || '').toLowerCase().trim();
             return (aria.includes('chia sẻ') || aria.includes('share') || text === 'chia sẻ' || text === 'share') &&
-                   !aria.includes('thích') && !aria.includes('bình luận');
+              !aria.includes('thích') && !aria.includes('bình luận');
           });
 
           if (shareBtn) {
@@ -1767,9 +1774,9 @@ async function taskFbBuffPost(page, config, profileId) {
         const shareNow = items.find(el => {
           const t = (el.innerText || '').toLowerCase().trim();
           const a = (el.getAttribute('aria-label') || '').toLowerCase().trim();
-          const matchText = t.includes('chia sẻ ngay') || t.includes('share now') || 
-                            a.includes('chia sẻ ngay') || a.includes('share now') ||
-                            t.includes('chia sẻ lên bảng feed') || t.includes('share to feed');
+          const matchText = t.includes('chia sẻ ngay') || t.includes('share now') ||
+            a.includes('chia sẻ ngay') || a.includes('share now') ||
+            t.includes('chia sẻ lên bảng feed') || t.includes('share to feed');
           return matchText && el.getBoundingClientRect().height > 0;
         });
 
@@ -1836,7 +1843,7 @@ async function taskFbAutoPostsInteract(page, config, profileId) {
   const isPostSpecificUrl = (u) => {
     const s = String(u || '').toLowerCase();
     return s.includes('/posts/') || s.includes('/photos/') || s.includes('/videos/') ||
-           s.includes('/reel/') || s.includes('/reels/') || s.includes('story_fbid') || s.includes('permalink.php');
+      s.includes('/reel/') || s.includes('/reels/') || s.includes('story_fbid') || s.includes('permalink.php');
   };
 
   const hasSpecificPosts = postList.some(p => isPostSpecificUrl(p.url || p));
@@ -1999,24 +2006,24 @@ async function fillPostCaption(page, captionText) {
 
     if (boxFound) {
       const box = page.locator('[data-topify-cbox="1"]').first();
-      await box.scrollIntoViewIfNeeded().catch(() => {});
-      await box.click({ timeout: 5000, force: true }).catch(() => {});
+      await box.scrollIntoViewIfNeeded().catch(() => { });
+      await box.click({ timeout: 5000, force: true }).catch(() => { });
       await safeWait(page, 200);
 
       // Thử click theo tọa độ chuột vào đầu box để đặt cursor chắc chắn
       const bBox = await box.boundingBox().catch(() => null);
       if (bBox) {
-        await page.mouse.click(bBox.x + Math.min(25, Math.max(10, bBox.width / 4)), bBox.y + Math.min(20, Math.max(10, bBox.height / 2))).catch(() => {});
+        await page.mouse.click(bBox.x + Math.min(25, Math.max(10, bBox.width / 4)), bBox.y + Math.min(20, Math.max(10, bBox.height / 2))).catch(() => { });
         await safeWait(page, 200);
       }
 
       const isMac = process.platform === 'darwin';
-      await page.keyboard.press(isMac ? 'Meta+A' : 'Control+A').catch(() => {});
-      await page.keyboard.press('Backspace').catch(() => {});
+      await page.keyboard.press(isMac ? 'Meta+A' : 'Control+A').catch(() => { });
+      await page.keyboard.press('Backspace').catch(() => { });
       await safeWait(page, 150);
 
       // Thử 1: Gõ bàn phím theo delay (Lexical native input events)
-      await page.keyboard.type(cleanCaption, { delay: 30 }).catch(() => {});
+      await page.keyboard.type(cleanCaption, { delay: 30 }).catch(() => { });
       await safeWait(page, 400);
 
       // Kiểm tra xem chữ đã xuất hiện trong dialog chưa
@@ -2031,7 +2038,7 @@ async function fillPostCaption(page, captionText) {
 
       if (!hasText) {
         // Thử 2: Dùng insertText của Playwright (beforeinput)
-        await page.keyboard.insertText(cleanCaption).catch(() => {});
+        await page.keyboard.insertText(cleanCaption).catch(() => { });
         await safeWait(page, 400);
       }
 
@@ -2055,7 +2062,7 @@ async function fillPostCaption(page, captionText) {
             dt.setData('text/plain', text);
             const pasteEv = new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true });
             el.dispatchEvent(pasteEv);
-          } catch(e) {}
+          } catch (e) { }
         }, cleanCaption);
         await safeWait(page, 400);
       }
@@ -2077,7 +2084,7 @@ async function fillPostCaption(page, captionText) {
           el.focus();
           try {
             document.execCommand('insertText', false, text);
-          } catch(e) {}
+          } catch (e) { }
         }, cleanCaption);
         await safeWait(page, 400);
       }
@@ -2141,7 +2148,7 @@ async function taskFbPostGroup(page, config, profileId) {
       document.querySelectorAll(closeSelectors.join(', ')).forEach(el => {
         if (el.getBoundingClientRect().width > 0) el.click();
       });
-    } catch(e) {}
+    } catch (e) { }
   });
 
   // Bước 2: Tìm và bấm nút Tạo bài viết trong Group
@@ -2176,7 +2183,7 @@ async function taskFbPostGroup(page, config, profileId) {
         }
       }
       if (dialogOpened) break;
-    } catch (e) {}
+    } catch (e) { }
   }
 
   if (!dialogOpened) {
@@ -2228,7 +2235,7 @@ async function taskFbPostGroup(page, config, profileId) {
           uploaded = true;
           console.log(`[PostGroup] ✅ Đã gắn video qua input[type="file"] có sẵn (thứ ${i + 1})`);
           break;
-        } catch (e) {}
+        } catch (e) { }
       }
     }
 
@@ -2255,13 +2262,13 @@ async function taskFbPostGroup(page, config, profileId) {
         const btn = page.locator(sel).first();
         if (await btn.isVisible().catch(() => false)) {
           try {
-            await btn.scrollIntoViewIfNeeded().catch(() => {});
+            await btn.scrollIntoViewIfNeeded().catch(() => { });
             await safeWait(page, 400);
             await btn.click({ timeout: 5000, force: true });
             btnClicked = true;
             console.log(`[PostGroup] Đã nhấp nút Ảnh/video qua selector: ${sel}`);
             break;
-          } catch (e) {}
+          } catch (e) { }
         }
       }
 
@@ -2352,7 +2359,7 @@ async function taskFbPostGroup(page, config, profileId) {
                 console.log('[PostGroup] ✅ Đã gắn video qua input[type="file"] sau khi nhấp dropzone');
                 break;
               }
-            } catch (e) {}
+            } catch (e) { }
           }
         }
       }
@@ -2368,7 +2375,7 @@ async function taskFbPostGroup(page, config, profileId) {
       if (!d) return false;
       const media = d.querySelectorAll('img[src^="blob:"], video, [style*="blob:"], [role="progressbar"]');
       return media.length > 0;
-    }, { timeout: 35000 }).catch(() => {});
+    }, { timeout: 35000 }).catch(() => { });
 
     await safeWait(page, 4000);
 
@@ -2431,13 +2438,13 @@ async function taskFbPostGroup(page, config, profileId) {
     const btn = page.locator(sel).last();
     if (await btn.isVisible().catch(() => false)) {
       try {
-        await btn.scrollIntoViewIfNeeded().catch(() => {});
+        await btn.scrollIntoViewIfNeeded().catch(() => { });
         await safeWait(page, 500);
         await btn.click({ timeout: 8000, force: true });
         postClicked = true;
         console.log(`[PostGroup] Đã bấm nút Đăng qua selector: ${sel}`);
         break;
-      } catch (e) {}
+      } catch (e) { }
     }
   }
 

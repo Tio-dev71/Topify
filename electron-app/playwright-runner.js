@@ -1113,27 +1113,33 @@ async function runPlaywrightLogin(accountData) {
           console.log('[Playwright][2FA-DEBUG] Lỗi khi log inputs:', debugErr.message);
         }
 
-        // === Tìm ô nhập 2FA với selector mở rộng ===
+        // === Tìm ô nhập 2FA với selector mở rộng (loại trừ input đang disabled/busy khi Facebook đang tự submit) ===
         const codeInput = page.locator(
-          'input[type="text"]:visible, ' +
-          'input[type="tel"]:visible, ' +
-          'input[type="number"]:visible, ' +
-          'input[inputmode="numeric"]:visible, ' +
-          'input[autocomplete="one-time-code"]:visible, ' +
-          '#approvals_code:visible, ' +
-          'input[name="approvals_code"]:visible'
+          'input[type="text"]:not([disabled]):not([aria-busy="true"]):visible, ' +
+          'input[type="tel"]:not([disabled]):not([aria-busy="true"]):visible, ' +
+          'input[type="number"]:not([disabled]):not([aria-busy="true"]):visible, ' +
+          'input[inputmode="numeric"]:not([disabled]):not([aria-busy="true"]):visible, ' +
+          'input[autocomplete="one-time-code"]:not([disabled]):not([aria-busy="true"]):visible, ' +
+          '#approvals_code:not([disabled]):visible, ' +
+          'input[name="approvals_code"]:not([disabled]):visible'
         ).first();
 
         let found2FAInput = await codeInput.isVisible({ timeout: 10000 }).catch(() => false);
+        let filledByFallback = false;
+
+        // Kiểm tra lại xem trang đã tự chuyển sang remember_browser hoặc đã có cookie c_user chưa
+        const alreadySubmitted2FA = page.url().includes('remember_browser') ||
+          (await browser.cookies('https://www.facebook.com').catch(() => [])).some(c => c.name === 'c_user');
 
         // === Fallback: Dùng JS evaluate tìm input nếu locator thất bại ===
-        if (!found2FAInput) {
+        if (!found2FAInput && !alreadySubmitted2FA) {
           console.log('[Playwright] Locator không tìm thấy, thử fallback JS evaluate...');
           try {
             const fallbackResult = await safePageEvaluate(page, (totpCode) => {
-              // Tìm tất cả input, ưu tiên input visible và chưa có value
+              // Tìm tất cả input, ưu tiên input visible và chưa bị disabled
               const allInputs = Array.from(document.querySelectorAll('input'));
               const candidates = allInputs.filter(el => {
+                if (el.disabled || el.getAttribute('aria-busy') === 'true') return false;
                 const rect = el.getBoundingClientRect();
                 const style = window.getComputedStyle(el);
                 const isVisible = rect.width > 0 && rect.height > 0 &&
@@ -1142,7 +1148,7 @@ async function runPlaywrightLogin(accountData) {
                 return isVisible && !isHiddenType;
               });
 
-              if (candidates.length === 0) return { success: false, reason: 'Không tìm thấy input visible nào' };
+              if (candidates.length === 0) return { success: false, reason: 'Không tìm thấy input visible/enabled nào' };
 
               // Ưu tiên theo thứ tự: numeric inputmode > tel type > text type > bất kỳ
               const prioritized = candidates.sort((a, b) => {
@@ -1157,6 +1163,10 @@ async function runPlaywrightLogin(accountData) {
               });
 
               const target = prioritized[0];
+              // Nếu ô đã chứa sẵn mã 6 số và đang xử lý, không ghi đè
+              if (target.value && target.value.trim() === totpCode) {
+                return { success: true, alreadyFilled: true, inputInfo: { type: target.type, id: target.id } };
+              }
               // Focus, clear, và nhập mã
               target.focus();
               target.value = '';
@@ -1186,7 +1196,8 @@ async function runPlaywrightLogin(accountData) {
 
             if (fallbackResult && fallbackResult.success) {
               console.log(`[Playwright] Fallback JS đã điền mã 2FA thành công vào input:`, JSON.stringify(fallbackResult.inputInfo));
-              found2FAInput = true; // Đánh dấu đã tìm thấy
+              found2FAInput = true;
+              filledByFallback = true;
             } else {
               console.log(`[Playwright] Fallback JS thất bại:`, fallbackResult?.reason || 'unknown');
             }
@@ -1195,37 +1206,48 @@ async function runPlaywrightLogin(accountData) {
           }
         }
 
-        if (found2FAInput) {
-          // Nếu tìm được bằng locator thì fill bình thường
-          if (await codeInput.isVisible({ timeout: 1000 }).catch(() => false)) {
-            console.log('[Playwright] Tìm thấy ô nhập 2FA bằng locator, tiến hành điền mã...');
-            await codeInput.fill(freshToken);
+        if (alreadySubmitted2FA) {
+          console.log('[Playwright] Facebook đang xử lý/chuyển trang remember_browser sau 2FA, bỏ qua bước điền lại.');
+          await page.waitForTimeout(3000);
+        } else if (found2FAInput) {
+          // Chỉ fill bằng locator nếu fallback chưa điền VÀ input vẫn còn enabled
+          if (!filledByFallback && await codeInput.isVisible({ timeout: 1000 }).catch(() => false)) {
+            const isEnabled = await codeInput.isEnabled({ timeout: 1500 }).catch(() => false);
+            if (isEnabled) {
+              console.log('[Playwright] Tìm thấy ô nhập 2FA bằng locator, tiến hành điền mã...');
+              await codeInput.fill(freshToken, { timeout: 6000 }).catch(err => {
+                console.warn('[Playwright] Bỏ qua lỗi fill 2FA (có thể trang đã chuyển tiếp):', err.message);
+              });
+            } else {
+              console.log('[Playwright] Ô nhập 2FA đã disabled/đang submit, bỏ qua bước điền.');
+            }
           }
           await page.waitForTimeout(500);
 
-          // Tìm nút Continue/Submit
-          const continue2FA = page.locator(
-            'div[role="button"]:has-text("Continue"):visible, ' +
-            'div[role="button"]:has-text("Tiếp tục"):visible, ' +
-            'button:has-text("Continue"):visible, ' +
-            'button:has-text("Tiếp tục"):visible, ' +
-            'button:has-text("Submit"):visible, ' +
-            'button:has-text("Gửi"):visible, ' +
-            'button:has-text("Xác nhận"):visible, ' +
-            '#checkpointSubmitButton:visible, ' +
-            'button[type="submit"]:visible'
-          ).first();
+          if (!page.url().includes('remember_browser')) {
+            // Tìm nút Continue/Submit
+            const continue2FA = page.locator(
+              'div[role="button"]:has-text("Continue"):visible, ' +
+              'div[role="button"]:has-text("Tiếp tục"):visible, ' +
+              'button:has-text("Continue"):visible, ' +
+              'button:has-text("Tiếp tục"):visible, ' +
+              'button:has-text("Submit"):visible, ' +
+              'button:has-text("Gửi"):visible, ' +
+              'button:has-text("Xác nhận"):visible, ' +
+              '#checkpointSubmitButton:visible, ' +
+              'button[type="submit"]:visible'
+            ).first();
 
-          if (await continue2FA.isVisible({ timeout: 3000 }).catch(() => false)) {
-            console.log('[Playwright] Tìm thấy nút Continue/Submit (2FA), click...');
-            await continue2FA.click({ force: true });
-          } else {
-            console.log('[Playwright] Không tìm thấy nút Continue, thử nhấn Enter...');
-            // Nếu fill bằng fallback JS, press Enter trên page
-            try {
-              await page.keyboard.press('Enter');
-            } catch (e) {
-              console.log('[Playwright] Lỗi nhấn Enter:', e.message);
+            if (await continue2FA.isVisible({ timeout: 3000 }).catch(() => false)) {
+              console.log('[Playwright] Tìm thấy nút Continue/Submit (2FA), click...');
+              await continue2FA.click({ force: true }).catch(() => { });
+            } else {
+              console.log('[Playwright] Không tìm thấy nút Continue, thử nhấn Enter...');
+              try {
+                await page.keyboard.press('Enter');
+              } catch (e) {
+                console.log('[Playwright] Lỗi nhấn Enter:', e.message);
+              }
             }
           }
 
@@ -1241,6 +1263,10 @@ async function runPlaywrightLogin(accountData) {
     await dismissFacebookPopups(page);
     try {
       const trustBtn = page.locator(
+        'div[role="button"]:has-text("Trust this device"):visible, ' +
+        'button:has-text("Trust this device"):visible, ' +
+        'div[role="button"]:has-text("Tin cậy thiết bị"):visible, ' +
+        'button:has-text("Tin cậy thiết bị"):visible, ' +
         'div[role="button"]:has-text("Continue"):visible, ' +
         'div[role="button"]:has-text("Tiếp tục"):visible, ' +
         'button:has-text("Save Browser"):visible, ' +
