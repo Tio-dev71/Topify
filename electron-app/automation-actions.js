@@ -135,8 +135,12 @@ function isSinglePostUrl(url) {
 }
 
 // AI Comment Generator (Priority: Server 9Router AI Gateway -> Local API Keys -> Fallback)
-async function generateAIComment(postContent, aiSettings = {}) {
+async function generateAIComment(postContent, aiSettings = {}, options = {}) {
   if (!postContent || postContent.trim().length === 0) return null;
+
+  const avoidComments = Array.isArray(options.avoidComments)
+    ? options.avoidComments.filter((c) => typeof c === 'string' && c.trim().length > 0).slice(-20)
+    : [];
 
   // 1. Ưu tiên hàng đầu: Gọi Cổng AI 9Router trên Server Topify (Không yêu cầu client cài key)
   try {
@@ -152,7 +156,10 @@ async function generateAIComment(postContent, aiSettings = {}) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         postText: postContent,
-        tone: 'natural'
+        tone: options.tone || 'natural',
+        postUrl: options.postUrl || undefined,
+        profileId: options.profileId || undefined,
+        avoidComments
       }),
       signal: controller.signal
     });
@@ -173,10 +180,21 @@ async function generateAIComment(postContent, aiSettings = {}) {
 
   // 2. Dự phòng: Nếu có cài đặt API key cá nhân cục bộ trong Settings
   const modelType = aiSettings.AI_MODEL || 'gemini-1.5-flash';
+  const localAngles = [
+    'Người đọc quan tâm thực tế (8-14 chữ), không dùng emoji.',
+    'Bạn đọc thân thiện dùng ngôn ngữ tự nhiên đời thường (6-11 chữ), có thể kèm 1 emoji.',
+    'Người đi làm điềm đạm, không mở đầu bằng "Chương trình" hay "Mong" (8-14 chữ).',
+    'Người lướt Facebook bình luận nhanh, rất ngắn gọn (4-8 chữ).'
+  ];
+  const pickedAngle = localAngles[Math.floor(Math.random() * localAngles.length)];
+  const avoidText = avoidComments.length > 0
+    ? `\nTRÁNH LẶP LẠI các câu đã có sau:\n${avoidComments.slice(-10).map((c, i) => `${i + 1}. "${c}"`).join('\n')}`
+    : '';
   const prompt = `Bạn là một người dùng Facebook bình thường, thân thiện và lịch sự.
-Hãy viết 1 câu bình luận NGẮN GỌN (dưới 15 chữ), tự nhiên, khen ngợi hoặc đồng tình với nội dung bài viết sau đây.
+Góc nhìn lần này: ${pickedAngle}
+Hãy viết 1 câu bình luận NGẮN GỌN (dưới 15 chữ), tự nhiên, đúng nội dung bài viết sau đây.
 Không dùng hashtag, không dùng biểu tượng cảm xúc quá nhiều, không viết hoa toàn bộ.
-Tuyệt đối chỉ trả về nội dung bình luận, không giải thích.
+Tuyệt đối chỉ trả về 1 câu bình luận, không giải thích.${avoidText}
 
 Nội dung bài viết: "${postContent}"`;
 
@@ -189,7 +207,7 @@ Nội dung bài viết: "${postContent}"`;
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             contents: [{ parts: [{ text: prompt }] }],
-            generationConfig: { temperature: 0.7, maxOutputTokens: 60 }
+            generationConfig: { temperature: 0.95, maxOutputTokens: 60 }
           })
         });
         if (res.ok) {
@@ -452,7 +470,7 @@ async function randomInteract(page, config, profileId, chance = 0.3) {
       try {
         if (config.useAiComment && postText && postText.trim().length > 10) {
           console.log('Generating AI comment for: ' + postText.substring(0, 30).replace(/\n/g, ' ') + '...');
-          const aiText = await generateAIComment(postText, config.aiSettings || {});
+          const aiText = await generateAIComment(postText, config.aiSettings || {}, { profileId });
           if (aiText) finalComment = aiText;
         }
       } catch (e) {
@@ -1380,11 +1398,12 @@ async function taskFbBuffPost(page, config, profileId) {
         markProfileCommented(profileId, config.targetUrl);
         commentAlready = true;
       } else {
-        // Lấy nội dung bài viết để AI comment (hỗ trợ cả bài nền màu, bài tin tức, bài trong dialog)
+        // Lấy nội dung bài viết + danh sách bình luận hiện có để AI comment tránh trùng lặp
         let postText = '';
+        let existingComments = [];
         if (config.useAiComment) {
           try {
-            postText = await safePageEvaluate(page, () => {
+            const extracted = await safePageEvaluate(page, () => {
               const dialogs = Array.from(document.querySelectorAll('div[role="dialog"]')).filter(d => {
                 const style = window.getComputedStyle(d);
                 if (style.display === 'none' || style.visibility === 'hidden') return false;
@@ -1394,12 +1413,36 @@ async function taskFbBuffPost(page, config, profileId) {
               });
               const dialog = dialogs.length > 0 ? dialogs[dialogs.length - 1] : null;
               const mainArticle = dialog || document.querySelector('[role="main"] div[role="article"]') || document.querySelector('[role="main"]');
-              if (!mainArticle) return '';
+              if (!mainArticle) return { text: '', comments: [] };
+
+              // Thu thập các bình luận đã hiển thị trong bài để AI né trùng lặp
+              const collectedComments = [];
+              const seenCmt = new Set();
+              const commentArticles = mainArticle.querySelectorAll('div[aria-label*="Bình luận"], div[aria-label*="Comment"], ul li div[dir="auto"]');
+              for (const node of commentArticles) {
+                if (node.closest('form')) continue;
+                const textNodes = node.matches('[dir="auto"]')
+                  ? [node]
+                  : Array.from(node.querySelectorAll('div[dir="auto"], span[dir="auto"]'));
+                for (const tn of textNodes) {
+                  if (tn.closest('a, [role="button"]')) continue;
+                  const cTxt = (tn.innerText || '').trim();
+                  if (cTxt.length < 6 || cTxt.length > 220) continue;
+                  const cLower = cTxt.toLowerCase();
+                  if (/^(thích|trả lời|phản hồi|chia sẻ|like|reply|share|xem thêm|\d+\s*(giờ|phút|ngày|tuần|tháng|h|m|d|y))$/i.test(cLower)) continue;
+                  if (!seenCmt.has(cLower)) {
+                    seenCmt.add(cLower);
+                    collectedComments.push(cTxt);
+                  }
+                  if (collectedComments.length >= 15) break;
+                }
+                if (collectedComments.length >= 15) break;
+              }
 
               // 1. Selector tiêu chuẩn của bài viết Facebook
               const standardMsg = mainArticle.querySelector('div[data-ad-preview="message"], div[data-ad-comet-preview="message"], div[data-ad-rendering-role="story_message"]');
               if (standardMsg && standardMsg.innerText && standardMsg.innerText.trim().length >= 10) {
-                return standardMsg.innerText.trim();
+                return { text: standardMsg.innerText.trim(), comments: collectedComments };
               }
 
               // 2. Bài viết nền màu (colored status background) hoặc blockquote/text lớn nằm phía trên phần bình luận
@@ -1426,10 +1469,14 @@ async function taskFbBuffPost(page, config, profileId) {
               if (candidates.length > 0) {
                 // Lấy đoạn nội dung dài và đầy đủ nhất
                 candidates.sort((a, b) => b.length - a.length);
-                return candidates[0];
+                return { text: candidates[0], comments: collectedComments };
               }
-              return '';
+              return { text: '', comments: collectedComments };
             });
+            if (extracted && typeof extracted === 'object') {
+              postText = extracted.text || '';
+              existingComments = Array.isArray(extracted.comments) ? extracted.comments : [];
+            }
           } catch (e) { }
 
           // Nếu DOM không bóc tách được chữ sạch hoặc quá ngắn -> ưu tiên dùng config.postContent đã quét từ API
@@ -1441,7 +1488,7 @@ async function taskFbBuffPost(page, config, profileId) {
             postText = '';
           }
           if (postText) {
-            console.log(`[Buff COMMENT] Nội dung bài viết trích xuất cho AI: "${postText.substring(0, 120).replace(/\n/g, ' ')}"`);
+            console.log(`[Buff COMMENT] Nội dung bài viết trích xuất cho AI (${existingComments.length} cmt đã có): "${postText.substring(0, 120).replace(/\n/g, ' ')}"`);
           }
         }
 
@@ -1452,7 +1499,11 @@ async function taskFbBuffPost(page, config, profileId) {
         if (config.useAiComment && postText && postText.trim().length >= 10) {
           try {
             console.log('[Buff COMMENT] Đang sinh bình luận AI...');
-            const aiText = await generateAIComment(postText, config.aiSettings || {});
+            const aiText = await generateAIComment(postText, config.aiSettings || {}, {
+              postUrl: config.targetUrl,
+              profileId,
+              avoidComments: existingComments,
+            });
             if (aiText) finalComment = aiText;
           } catch (aiErr) {
             console.warn('[Buff COMMENT] Sinh AI comment thất bại, dùng fallback:', aiErr.message);

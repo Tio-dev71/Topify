@@ -1396,66 +1396,376 @@ export interface SocialCommentResult {
   modelUsed?: string;
 }
 
+interface CommentHistoryEntry {
+  items: string[];
+  lastAngles: number[];
+  updatedAt: number;
+}
+
+const COMMENT_HISTORY_TTL_MS = 2 * 60 * 60 * 1000;
+const MAX_POSTS_IN_MEMORY = 300;
+const MAX_COMMENTS_PER_POST = 30;
+
+const COMMENT_ANGLES: string[] = [
+  'Người đọc quan tâm thực tế: nêu ngắn gọn điểm đáng chú ý hoặc lợi ích cụ thể trong bài (8-14 chữ), KHÔNG dùng emoji.',
+  'Bạn đọc trẻ thân thiện: chia sẻ cảm nhận tự nhiên, ngôn ngữ đời thường (6-11 chữ), tối đa 1 emoji phù hợp.',
+  'Người đi làm điềm đạm: nhận xét súc tích, nghiêm túc về tác động tích cực của sự việc (8-14 chữ), KHÔNG mở đầu bằng "Chương trình" hay "Mong".',
+  'Người lướt Facebook phản hồi nhanh: viết rất ngắn gọn (4-7 chữ) thật tự nhiên như người bình thường, không văn mẫu.',
+  'Người đặt câu hỏi nhẹ nhàng hoặc bày tỏ sự tò mò tích cực bám sát thông tin có trong bài (7-14 chữ), không bịa thêm chi tiết.',
+  'Người ủng hộ từ góc nhìn cộng đồng/người dân địa phương (7-13 chữ), diễn đạt hoàn toàn khác các câu đã bình luận.',
+  'Người chú ý chi tiết cụ thể trong bài (tên địa danh, con số, hoạt động hoặc nhân vật được nhắc) để nhận xét ngắn (8-15 chữ).',
+  'Người bình luận cởi mở, gần gũi, KHÔNG dùng các từ sáo rỗng như "thiết thực", "ý nghĩa", "tầm cỡ", "vươn tầm".',
+  'Người ghi nhận nỗ lực hoặc tinh thần tích cực từ bài viết bằng cách nói mới mẻ (6-12 chữ), không kết thúc bằng chữ "ạ".',
+  'Người chia sẻ cảm xúc lạc quan, hào hứng vừa phải (5-11 chữ), đổi cấu trúc câu hoàn toàn so với mẫu phổ biến.',
+  'Người để lại lời chúc hoặc lời nhắn động viên gắn đúng với ngữ cảnh bài viết (6-13 chữ).',
+  'Người nhận xét ngắn gọn kiểu tin tức/bàn luận nhẹ: nêu 1 ý đồng tình ngắn gọn, rõ ràng (6-12 chữ), không emoji.',
+];
+
+const GENERIC_FALLBACK_POOL: string[] = [
+  'Thông tin rất đáng quan tâm.',
+  'Mong mọi thứ triển khai thuận lợi.',
+  'Cập nhật hay quá, cảm ơn page đã chia sẻ.',
+  'Đáng chú ý thật sự luôn.',
+  'Ủng hộ nhiệt tình những hoạt động như vậy.',
+  'Quá tuyệt vời cho cộng đồng.',
+  'Hy vọng sẽ ngày càng phát triển hơn nữa.',
+  'Tin vui đáng mong đợi quá.',
+];
+
+function getCommentHistoryMap(): Map<string, CommentHistoryEntry> {
+  const g = globalThis as typeof globalThis & {
+    __topifyCommentHistory?: Map<string, CommentHistoryEntry>;
+  };
+  if (!g.__topifyCommentHistory) {
+    g.__topifyCommentHistory = new Map<string, CommentHistoryEntry>();
+  }
+  return g.__topifyCommentHistory;
+}
+
+function hashText(input: string): string {
+  let hash = 2166136261;
+  for (let i = 0; i < input.length; i++) {
+    hash ^= input.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return (hash >>> 0).toString(36);
+}
+
+function normalizePostKey(postText: string, postUrl?: string): string {
+  if (postUrl && typeof postUrl === 'string' && postUrl.trim().length > 0) {
+    try {
+      const parsed = new URL(postUrl.trim());
+      const keepParams = ['fbid', 'story_fbid', 'id', 'v', 'set', 'pfbid']
+        .map((k) => {
+          const val = parsed.searchParams.get(k);
+          return val ? `${k}=${val}` : '';
+        })
+        .filter(Boolean)
+        .sort()
+        .join('&');
+      const cleanPath = parsed.pathname.replace(/\/+$/, '').toLowerCase();
+      if (cleanPath && cleanPath !== '/' && cleanPath !== '/permalink.php') {
+        return `url:${cleanPath}${keepParams ? '?' + keepParams : ''}`;
+      }
+      if (keepParams) {
+        return `url:${cleanPath}?${keepParams}`;
+      }
+    } catch {
+      const cleanRaw = postUrl.trim().split('#')[0].split('?')[0].replace(/\/+$/, '').toLowerCase();
+      if (cleanRaw.length > 10) return `url:${cleanRaw}`;
+    }
+  }
+  const normalizedText = postText.trim().toLowerCase().replace(/\s+/g, ' ').slice(0, 320);
+  return `text:${hashText(normalizedText)}`;
+}
+
+export function normalizeCommentForSimilarity(text: string): string {
+  return String(text || '')
+    .toLowerCase()
+    .normalize('NFC')
+    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function isCommentTooSimilar(candidate: string, avoidList: string[]): boolean {
+  const candNorm = normalizeCommentForSimilarity(candidate);
+  if (!candNorm || candNorm.length < 3) return true;
+
+  const candTokens = candNorm.split(' ').filter(Boolean);
+  const candSet = new Set(candTokens);
+  const candPrefix3 = candTokens.length >= 4 ? candTokens.slice(0, 3).join(' ') : '';
+
+  for (const existing of avoidList) {
+    const prevNorm = normalizeCommentForSimilarity(existing);
+    if (!prevNorm) continue;
+
+    if (candNorm === prevNorm) return true;
+    if (
+      candNorm.length >= 12 &&
+      prevNorm.length >= 12 &&
+      (candNorm.includes(prevNorm) || prevNorm.includes(candNorm))
+    ) {
+      return true;
+    }
+
+    const prevTokens = prevNorm.split(' ').filter(Boolean);
+    if (candTokens.length >= 4 && prevTokens.length >= 4) {
+      const prevPrefix3 = prevTokens.slice(0, 3).join(' ');
+      if (candPrefix3 && candPrefix3 === prevPrefix3) {
+        return true;
+      }
+
+      const prevSet = new Set(prevTokens);
+      let intersection = 0;
+      candSet.forEach((tok) => {
+        if (prevSet.has(tok)) intersection++;
+      });
+      const union = candSet.size + prevSet.size - intersection;
+      const jaccard = union > 0 ? intersection / union : 0;
+      const overlap = Math.min(candSet.size, prevSet.size) > 0
+        ? intersection / Math.min(candSet.size, prevSet.size)
+        : 0;
+
+      if (jaccard >= 0.52 || overlap >= 0.70) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+function getOrCreatePostHistory(key: string): CommentHistoryEntry {
+  const map = getCommentHistoryMap();
+  const now = Date.now();
+
+  // Prune expired or oversized cache entries
+  if (map.size > MAX_POSTS_IN_MEMORY) {
+    for (const [k, v] of map.entries()) {
+      if (now - v.updatedAt > COMMENT_HISTORY_TTL_MS) {
+        map.delete(k);
+      }
+    }
+    if (map.size > MAX_POSTS_IN_MEMORY) {
+      const oldestKey = map.keys().next().value;
+      if (oldestKey) map.delete(oldestKey);
+    }
+  }
+
+  const existing = map.get(key);
+  if (existing && now - existing.updatedAt <= COMMENT_HISTORY_TTL_MS) {
+    existing.updatedAt = now;
+    return existing;
+  }
+
+  const fresh: CommentHistoryEntry = { items: [], lastAngles: [], updatedAt: now };
+  map.set(key, fresh);
+  return fresh;
+}
+
+function recordPostComment(entry: CommentHistoryEntry, comment: string, angleIdx?: number): void {
+  const trimmed = comment.trim();
+  if (!trimmed) return;
+  if (!entry.items.includes(trimmed)) {
+    entry.items.push(trimmed);
+    if (entry.items.length > MAX_COMMENTS_PER_POST) {
+      entry.items.shift();
+    }
+  }
+  if (typeof angleIdx === 'number') {
+    entry.lastAngles.push(angleIdx);
+    if (entry.lastAngles.length > 8) {
+      entry.lastAngles.shift();
+    }
+  }
+  entry.updatedAt = Date.now();
+}
+
+function pickDistinctAngleIndex(excludeIndices: number[], seedOffset = 0): number {
+  const candidates: number[] = [];
+  for (let i = 0; i < COMMENT_ANGLES.length; i++) {
+    if (!excludeIndices.includes(i)) candidates.push(i);
+  }
+  const pool = candidates.length > 0 ? candidates : COMMENT_ANGLES.map((_, idx) => idx);
+  const randIdx = (Math.floor(Math.random() * pool.length) + seedOffset) % pool.length;
+  return pool[randIdx];
+}
+
+function pickFallbackComment(postText: string, avoidList: string[]): string {
+  const lower = postText.toLowerCase();
+  let topicPool: string[] = [];
+
+  if (lower.includes('chúc mừng') || lower.includes('sinh nhật') || lower.includes('kỷ niệm')) {
+    topicPool = [
+      'Chúc mừng nhé ạ! 🎉',
+      'Thật sự chúc mừng luôn nha.',
+      'Niềm vui lớn quá, chúc mừng mọi người!',
+      'Chúc hành trình phía trước thật rực rỡ nhé.',
+    ];
+  } else if (lower.includes('phú quốc') || lower.includes('du lịch') || lower.includes('biển') || lower.includes('resort')) {
+    topicPool = [
+      'Phú Quốc ngày càng có nhiều tin tích cực.',
+      'Đảo ngọc phát triển nhanh thật sự.',
+      'Nghe thông tin ở Phú Quốc mà thấy phấn khởi ghê.',
+      'Rất đáng để mong chờ tại Phú Quốc thời gian tới.',
+    ];
+  } else if (lower.includes('y tế') || lower.includes('bệnh viện') || lower.includes('khám') || lower.includes('sức khỏe') || lower.includes('bác sĩ')) {
+    topicPool = [
+      'Rất mừng cho bà con khi có thêm hoạt động hỗ trợ sức khỏe.',
+      'Mong những đợt khám chữa bệnh thế này được duy trì đều đặn.',
+      'Thông tin hữu ích cho nhiều gia đình đang cần.',
+      'Chăm lo sức khỏe cộng đồng lúc nào cũng thiết thực nhất.',
+    ];
+  } else if (lower.includes('giảm giá') || lower.includes('khuyến mãi') || lower.includes('sale') || lower.includes('ưu đãi')) {
+    topicPool = [
+      'Ưu đãi hấp dẫn quá, để mình tham khảo thêm.',
+      'Giá tốt quá, cảm ơn shop chia sẻ thông tin nhé.',
+      'Đợt này nhiều lựa chọn ổn áp ghê.',
+      'Quan tâm ạ, nhìn hợp lý quá.',
+    ];
+  } else if (lower.includes('cười') || lower.includes('=)))') || lower.includes('haha') || lower.includes('hài')) {
+    topicPool = [
+      'Đọc xong bật cười luôn 😂',
+      'Duyên dáng thực sự luôn á.',
+      'Quá hài hước luôn trời.',
+      'Giải trí đầu ngày quá ổn áp.',
+    ];
+  } else if (lower.includes('đẹp') || lower.includes('xinh') || lower.includes('ảnh')) {
+    topicPool = [
+      'Góc chụp đẹp xuất sắc luôn nè ✨',
+      'Khung hình nhìn cuốn hút thật sự.',
+      'Màu ảnh dịu mắt và tự nhiên quá.',
+      'Nhìn hình là thấy có không khí liền.',
+    ];
+  }
+
+  const combinedPool = [...topicPool, ...GENERIC_FALLBACK_POOL];
+  const nonSimilar = combinedPool.filter((c) => !isCommentTooSimilar(c, avoidList));
+  const finalPool = nonSimilar.length > 0 ? nonSimilar : combinedPool;
+  return finalPool[Math.floor(Math.random() * finalPool.length)];
+}
+
 export async function generateSocialComment(params: {
   postText: string;
   tone?: string;
   customPrompt?: string;
+  postUrl?: string;
+  profileId?: string;
+  avoidComments?: string[];
 }): Promise<SocialCommentResult> {
-  const { postText, tone = 'natural', customPrompt } = params;
+  const { postText, tone = 'natural', customPrompt, postUrl, profileId, avoidComments = [] } = params;
 
   if (!postText || postText.trim().length === 0) {
+    const emptyFallbacks = [
+      'Thả tim cho bài viết nhé ❤️',
+      'Cập nhật hay quá ạ.',
+      'Ủng hộ bài viết này nha.',
+      'Nội dung rất đáng xem.',
+    ];
     return {
-      comment: 'Thả tim cho bài viết ạ ❤️',
+      comment: emptyFallbacks[Math.floor(Math.random() * emptyFallbacks.length)],
       isAiGenerated: false,
     };
   }
+
+  const postKey = normalizePostKey(postText, postUrl);
+  const historyEntry = getOrCreatePostHistory(postKey);
+  const cleanExternalAvoid = Array.isArray(avoidComments)
+    ? avoidComments.filter((c): c is string => typeof c === 'string' && c.trim().length > 0).map((c) => c.trim())
+    : [];
+
+  const mergedAvoid = Array.from(new Set([...historyEntry.items, ...cleanExternalAvoid])).slice(-25);
+  const attemptedAngles = [...historyEntry.lastAngles];
+  const profileSeed = profileId ? Number.parseInt(hashText(profileId), 36) : Math.floor(Math.random() * 100);
 
   if (isNineRouterConfigured()) {
     try {
       const client = getNineRouterClient();
       if (client) {
-        const prompt = customPrompt || `Bạn là một người dùng mạng xã hội Facebook bình thường, lịch sự và tự nhiên.
-Hãy viết ĐÚNG 1 CÂU bình luận ngắn gọn (dưới 15 chữ), tự nhiên và BÁM SÁT ĐÚNG NỘI DUNG bài viết dưới đây.
-Quy tắc bắt buộc:
-- Nếu bài viết là tin tức thời sự, y tế, kinh tế, xã hội: bình luận nghiêm túc, đúng chủ đề bài viết (VD đồng tình, bày tỏ suy nghĩ về vấn đề nêu trong bài).
-- TUYỆT ĐỐI KHÔNG tự bịa chi tiết không có trong bài viết (không tự nhắc đến thú cưng/mèo, game, ảnh cũ, hay hỏi mua bán/xin giá nếu bài viết không bán hàng).
-- Tùy ngữ cảnh bài viết mà dùng giọng điệu phù hợp (${tone}), có thể kèm tối đa 1 emoji tự nhiên.
-- Không dùng hashtag, không viết hoa toàn bộ, không mở ngoặc kép, không giải thích. Chỉ trả về duy nhất 1 câu bình luận.
-
-Nội dung bài viết: "${postText.substring(0, 1000)}"`;
-
         const candidateModels = Array.from(new Set([
           process.env.NINE_ROUTER_MODEL?.trim() || 'ag/gemini-3-flash',
           'ag/gemini-3-flash',
           'ag/claude-sonnet-4-6',
         ].filter(Boolean)));
 
-        for (const modelToTry of candidateModels) {
+        let bestCandidate: { comment: string; modelUsed: string; angleIdx: number } | null = null;
+        const maxGenerationAttempts = 3;
+
+        for (let attempt = 0; attempt < maxGenerationAttempts; attempt++) {
+          const angleIdx = pickDistinctAngleIndex(attemptedAngles, profileSeed + attempt);
+          attemptedAngles.push(angleIdx);
+          const angleInstruction = COMMENT_ANGLES[angleIdx];
+
+          const avoidSnippet = mergedAvoid.length > 0
+            ? `\nDANH SÁCH BÌNH LUẬN ĐÃ CÓ (BẮT BUỘC NÉ TRÁNH - KHÔNG ĐƯỢC LẶP LẠI Ý, CỤM TỪ MỞ ĐẦU HOẶC CẤU TRÚC CÂU):\n${mergedAvoid
+                .slice(-15)
+                .map((c, idx) => `${idx + 1}. "${c.slice(0, 120)}"`)
+                .join('\n')}\n`
+            : '';
+
+          const prompt = customPrompt
+            ? `${customPrompt}\nGóc nhìn người viết: ${angleInstruction}${avoidSnippet}\nNội dung bài viết: "${postText.substring(0, 1000)}"`
+            : `Bạn đang đóng vai MỘT người dùng Facebook riêng biệt bình luận vào bài viết dưới đây.
+GÓC NHÌN BẮT BUỘC LẦN NÀY: ${angleInstruction}
+
+Quy tắc bắt buộc:
+- Viết ĐÚNG 1 CÂU bình luận ngắn gọn (khoảng 4-15 chữ), tự nhiên như người Việt dùng Facebook thật và BÁM SÁT ĐÚNG NỘI DUNG bài viết.
+- TUYỆT ĐỐI KHÔNG tự bịa chi tiết không có trong bài viết (không tự nhắc đến thú cưng/mèo, game, ảnh cũ, hay hỏi mua bán/xin giá nếu bài viết không bán hàng).
+- Tùy ngữ cảnh bài viết mà dùng giọng điệu phù hợp (${tone}). Mỗi người có cách mở đầu câu và từ vựng riêng, tránh lặp mô-típ quen thuộc.
+- Không dùng hashtag, không viết hoa toàn bộ, không mở ngoặc kép, không giải thích. Chỉ trả về duy nhất 1 câu bình luận.
+${avoidSnippet}
+Nội dung bài viết: "${postText.substring(0, 1000)}"`;
+
+          const modelToTry = candidateModels[attempt % candidateModels.length];
+          const temperature = attempt === 0 ? 0.95 : 1.05;
+
           try {
             const completion = await client.chat.completions.create({
               model: modelToTry,
               messages: [{ role: 'user', content: prompt }],
-              temperature: 0.8,
-              max_tokens: 60,
+              temperature,
+              max_tokens: 75,
               stream: false,
             });
 
             const rawReply = completion.choices[0]?.message?.content?.trim() || '';
-            const cleaned = rawReply
+            const firstLine = rawReply.split(/\r?\n/).map((l) => l.trim()).find(Boolean) || '';
+            const cleaned = firstLine
+              .replace(/^[\d]+[.)]\s*/, '')
               .replace(/^["'“”«»]+|["'“”«»]+$/g, '')
               .replace(/^\*\*|\*\*$/g, '')
               .trim();
 
-            if (cleaned && cleaned.length > 0 && cleaned.length < 150) {
-              return {
-                comment: cleaned,
-                isAiGenerated: true,
-                modelUsed: modelToTry,
-              };
+            if (cleaned && cleaned.length > 1 && cleaned.length < 160) {
+              if (!isCommentTooSimilar(cleaned, mergedAvoid)) {
+                recordPostComment(historyEntry, cleaned, angleIdx);
+                return {
+                  comment: cleaned,
+                  isAiGenerated: true,
+                  modelUsed: modelToTry,
+                };
+              }
+
+              console.warn(`[9router] Rejected similar AI comment (attempt ${attempt + 1}): "${cleaned}"`);
+              if (!bestCandidate) {
+                bestCandidate = { comment: cleaned, modelUsed: modelToTry, angleIdx };
+              }
+              mergedAvoid.push(cleaned);
             }
           } catch (modelErr: any) {
             console.warn(`[9router] generateSocialComment failed with ${modelToTry}:`, modelErr?.message || modelErr);
           }
+        }
+
+        // If all AI retries produced slightly similar phrasings, pick a distinct fallback if avoid list isn't empty; otherwise keep AI
+        if (bestCandidate && mergedAvoid.length === 0) {
+          recordPostComment(historyEntry, bestCandidate.comment, bestCandidate.angleIdx);
+          return {
+            comment: bestCandidate.comment,
+            isAiGenerated: true,
+            modelUsed: bestCandidate.modelUsed,
+          };
         }
       }
     } catch (e: any) {
@@ -1463,20 +1773,8 @@ Nội dung bài viết: "${postText.substring(0, 1000)}"`;
     }
   }
 
-  // Smart Heuristic Fallback based on keywords in postText
-  const lower = postText.toLowerCase();
-  let fallbackComment = 'Thả tim cho bài viết ạ ❤️';
-  if (lower.includes('chúc mừng') || lower.includes('sinh nhật') || lower.includes('kỷ niệm')) {
-    fallbackComment = 'Chúc mừng nhé ạ! 🎉';
-  } else if (lower.includes('phú quốc') || lower.includes('du lịch') || lower.includes('biển') || lower.includes('resort')) {
-    fallbackComment = 'Phú Quốc đẹp mê luôn, muốn đi quá 😍';
-  } else if (lower.includes('giảm giá') || lower.includes('khuyến mãi') || lower.includes('sale') || lower.includes('ưu đãi')) {
-    fallbackComment = 'Deal xịn quá ad ơi, inbox mình với nha!';
-  } else if (lower.includes('cười') || lower.includes('=)))') || lower.includes('haha') || lower.includes('hài')) {
-    fallbackComment = 'Haha hài xỉu luôn á trời 😂';
-  } else if (lower.includes('đẹp') || lower.includes('xinh') || lower.includes('ảnh')) {
-    fallbackComment = 'Góc chụp đẹp xuất sắc luôn nè ✨';
-  }
+  const fallbackComment = pickFallbackComment(postText, mergedAvoid);
+  recordPostComment(historyEntry, fallbackComment);
 
   return {
     comment: fallbackComment,

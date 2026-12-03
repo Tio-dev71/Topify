@@ -195,10 +195,16 @@ export class AutomationEngine {
           if (config.useAiComment && postText && postText.trim().length > 5) {
             try {
               const apiUrl = (process.env.API_URL || 'https://topify.vn/api').replace(/\/+$/, '');
+              let currentUrl = '';
+              try { currentUrl = page.url(); } catch {}
               const sRes = await fetch(`${apiUrl}/ai/generate-comment`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ postText }),
+                body: JSON.stringify({
+                  postText,
+                  postUrl: currentUrl || undefined,
+                  profileId: profileId || undefined,
+                }),
                 signal: AbortSignal.timeout(10000)
               });
               if (sRes.ok) {
@@ -712,10 +718,16 @@ export class AutomationEngine {
         if (config.useAiComment && postText && postText.trim().length > 5) {
           try {
             const apiUrl = (process.env.API_URL || 'https://topify.vn/api').replace(/\/+$/, '');
+            let currentUrl = '';
+            try { currentUrl = page.url(); } catch {}
             const sRes = await fetch(`${apiUrl}/ai/generate-comment`, {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ postText }),
+              body: JSON.stringify({
+                postText,
+                postUrl: currentUrl || undefined,
+                profileId: profileId || undefined,
+              }),
               signal: AbortSignal.timeout(10000)
             });
             if (sRes.ok) {

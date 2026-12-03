@@ -4,12 +4,25 @@ import { generateSocialComment } from '@/lib/ai/9router';
 export async function POST(req: NextRequest) {
   try {
     const body = await req.json().catch(() => ({}));
-    const { postText, tone = 'natural', customPrompt } = body;
+    const {
+      postText,
+      tone = 'natural',
+      customPrompt,
+      postUrl,
+      profileId,
+      avoidComments,
+    } = body;
 
     if (!postText || typeof postText !== 'string' || postText.trim().length === 0) {
+      const emptyFallbacks = [
+        'Thả tim cho bài viết nhé ❤️',
+        'Cập nhật hay quá ạ.',
+        'Ủng hộ bài viết này nha.',
+        'Nội dung rất đáng xem.',
+      ];
       return NextResponse.json({
         success: true,
-        comment: 'Thả tim cho bài viết ạ ❤️',
+        comment: emptyFallbacks[Math.floor(Math.random() * emptyFallbacks.length)],
         isAiGenerated: false,
       });
     }
@@ -18,6 +31,9 @@ export async function POST(req: NextRequest) {
       postText,
       tone,
       customPrompt,
+      postUrl: typeof postUrl === 'string' ? postUrl : undefined,
+      profileId: typeof profileId === 'string' ? profileId : undefined,
+      avoidComments: Array.isArray(avoidComments) ? avoidComments : undefined,
     });
 
     return NextResponse.json({
@@ -32,7 +48,7 @@ export async function POST(req: NextRequest) {
       {
         success: false,
         error: error?.message || 'Failed to generate comment',
-        comment: 'Thả tim cho bài viết ạ ❤️',
+        comment: 'Thông tin rất đáng quan tâm.',
       },
       { status: 500 }
     );
