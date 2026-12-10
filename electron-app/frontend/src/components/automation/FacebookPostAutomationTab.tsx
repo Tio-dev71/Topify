@@ -304,6 +304,97 @@ export function FacebookPostAutomationTab() {
   };
 
   // ========================================================
+  // UNIFIED SCAN HELPER (LOCAL ELECTRON FALLBACK FOR GROUPS / BLOCKED PAGES)
+  // ========================================================
+  const scanPostsWithFallback = async (scanUrl: string, limitCount: number): Promise<{
+    success: boolean;
+    posts: ScannedPost[];
+    pageName?: string;
+    source?: string;
+    error?: string;
+  }> => {
+    const cleanUrl = scanUrl.trim();
+    const isGroupTarget = cleanUrl.includes('/groups/');
+    const canLocalScan = typeof window !== 'undefined' && typeof window.electron?.scanFacebookPosts === 'function';
+
+    const tryLocalScan = async () => {
+      if (!canLocalScan) return null;
+      try {
+        const localRes = await window.electron!.scanFacebookPosts!({
+          targetUrl: cleanUrl,
+          limit: limitCount,
+          accounts,
+        });
+        if (localRes?.success && Array.isArray(localRes.posts) && localRes.posts.length > 0) {
+          return {
+            success: true,
+            posts: localRes.posts as ScannedPost[],
+            pageName: localRes.pageName || 'Facebook',
+            source: localRes.source || 'local_playwright',
+          };
+        }
+        return localRes ? { success: false, posts: [] as ScannedPost[], error: localRes.error } : null;
+      } catch (e: any) {
+        console.warn('Local Playwright scan failed:', e?.message || e);
+        return null;
+      }
+    };
+
+    const tryServerScan = async () => {
+      try {
+        const scanRes = await api.post('/automation/facebook-posts', {
+          action: 'scan',
+          targetUrl: cleanUrl,
+          limit: limitCount,
+        });
+        if (scanRes.data?.success && Array.isArray(scanRes.data.posts) && scanRes.data.posts.length > 0) {
+          return {
+            success: true,
+            posts: scanRes.data.posts as ScannedPost[],
+            pageName: scanRes.data.pageName || 'Fanpage Facebook',
+            source: scanRes.data.source || 'server',
+          };
+        }
+        return { success: false, posts: [] as ScannedPost[], error: scanRes.data?.error };
+      } catch (scanErr: any) {
+        return {
+          success: false,
+          posts: [] as ScannedPost[],
+          error: scanErr?.response?.data?.error || scanErr?.message,
+        };
+      }
+    };
+
+    // Với Facebook Group trên Desktop App: ưu tiên quét cục bộ trước vì IP VPS thường bị ép đăng nhập & thiếu phiên
+    if (isGroupTarget && canLocalScan) {
+      const localFirst = await tryLocalScan();
+      if (localFirst?.success) return localFirst;
+      const serverFallback = await tryServerScan();
+      if (serverFallback.success) return serverFallback;
+      return {
+        success: false,
+        posts: [],
+        error: localFirst?.error || serverFallback.error || 'Không quét được bài viết mới từ Group này.',
+      };
+    }
+
+    // Với Fanpage: ưu tiên server (nhanh + có cache DB), lỗi hoặc rỗng thì fallback sang Playwright cục bộ
+    const serverFirst = await tryServerScan();
+    if (serverFirst.success) return serverFirst;
+    if (canLocalScan) {
+      const localFallback = await tryLocalScan();
+      if (localFallback?.success) return localFallback;
+      return {
+        success: false,
+        posts: [],
+        error: localFallback?.error || serverFirst.error || 'Không tìm thấy bài viết mới.',
+      };
+    }
+
+    return serverFirst;
+  };
+
+  // ========================================================
   // EXECUTE MULTI-PAGE SCHEDULE RUN (MUTEX SAFE + BATCH KILL)
   // ========================================================
   const executeScheduleRun = async (sched: PageSchedule) => {
@@ -313,20 +404,9 @@ export function FacebookPostAutomationTab() {
     setQueueMessage(`Đang chạy Fanpage: ${sched.pageName} (tránh xung đột)`);
 
     try {
-      // 1. Quét các bài viết mới nhất từ Fanpage
-      let newestPosts: ScannedPost[] = [];
-      try {
-        const scanRes = await api.post('/automation/facebook-posts', {
-          action: 'scan',
-          targetUrl: sched.pageUrl,
-          limit: 3,
-        });
-        if (scanRes.data?.success && Array.isArray(scanRes.data.posts)) {
-          newestPosts = scanRes.data.posts;
-        }
-      } catch (scanErr: any) {
-        console.warn('Lỗi quét bài cho lịch:', scanErr);
-      }
+      // 1. Quét các bài viết mới nhất từ Fanpage/Group (có fallback Playwright cục bộ cho Group)
+      const scanOutcome = await scanPostsWithFallback(sched.pageUrl, 3);
+      const newestPosts: ScannedPost[] = scanOutcome.posts || [];
 
       if (newestPosts.length === 0) {
         // Không tìm thấy bài hoặc Fanpage chưa có bài mới
@@ -679,25 +759,21 @@ export function FacebookPostAutomationTab() {
     const t2 = setTimeout(() => setScanStep('Đang đồng bộ dữ liệu bài viết mới...'), 4000);
 
     try {
-      const res = await api.post('/automation/facebook-posts', {
-        action: 'scan',
-        targetUrl: urlToScan,
-        limit: scanLimit,
-      });
+      const res = await scanPostsWithFallback(urlToScan, scanLimit);
 
-      if (res.data?.success && Array.isArray(res.data.posts)) {
-        setScannedPosts(res.data.posts);
-        setPageTitle(res.data.pageName || 'Fanpage Facebook');
-        setScanSource(res.data.source || '');
-        setSelectedPostIds(new Set(res.data.posts.map((p: any) => p.id)));
-        toast.success(`Đã quét thành công ${res.data.posts.length} bài viết thực tế từ Facebook!`);
+      if (res.success && res.posts.length > 0) {
+        setScannedPosts(res.posts);
+        setPageTitle(res.pageName || 'Fanpage Facebook');
+        setScanSource(res.source || '');
+        setSelectedPostIds(new Set(res.posts.map((p: any) => p.id)));
+        toast.success(`Đã quét thành công ${res.posts.length} bài viết thực tế từ Facebook!`);
         fetchTrackedPages();
       } else {
-        toast.error('Không tìm thấy bài viết nào hoặc Fanpage ở chế độ riêng tư.');
+        toast.error(res.error || 'Không tìm thấy bài viết nào hoặc Group/Fanpage yêu cầu đăng nhập.');
       }
     } catch (err: any) {
       console.error('Scan error', err);
-      toast.error(err.response?.data?.error || 'Lỗi khi quét bài viết mới');
+      toast.error(err?.message || 'Lỗi khi quét bài viết mới');
     } finally {
       clearTimeout(t1);
       clearTimeout(t2);

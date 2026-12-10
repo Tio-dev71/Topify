@@ -98,7 +98,21 @@ export function cleanFacebookPostUrl(rawUrl: string, fallbackBaseUrl: string): s
       return `${parsed.origin}${parsed.pathname}${retained.length > 0 ? '?' + retained.join('&') : ''}`;
     }
 
-    // For standard clean paths like /posts/pfbid... or /videos/... or /groups/.../posts/...
+    const isPostPath =
+      parsed.pathname.includes('/posts/') ||
+      parsed.pathname.includes('/permalink/') ||
+      parsed.pathname.includes('/photos/') ||
+      parsed.pathname.includes('/videos/') ||
+      parsed.pathname.includes('/reel/') ||
+      parsed.pathname.includes('/reels/');
+
+    // For standard clean paths like /posts/pfbid... or /videos/... or /groups/.../permalink/...
+    if (isPostPath) {
+      parsed.search = '';
+      parsed.hash = '';
+      return parsed.toString();
+    }
+
     parsed.search = '';
     parsed.hash = '';
     return parsed.toString();
@@ -209,8 +223,19 @@ export async function scrapeFacebookWithPlaywright(
 
   try {
     const page = await context.newPage();
-    await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 25000 });
+    const isGroupTarget = targetUrl.includes('/groups/');
+    let navUrl = targetUrl;
+    if (isGroupTarget && !targetUrl.includes('sorting_setting=')) {
+      navUrl = `${targetUrl}${targetUrl.includes('?') ? '&' : '?'}sorting_setting=CHRONOLOGICAL`;
+    }
+    await page.goto(navUrl, { waitUntil: 'domcontentloaded', timeout: 25000 });
     await page.waitForTimeout(2500);
+
+    // Bail out immediately if Facebook redirected to login/checkpoint wall
+    if (page.url().includes('/login') || page.url().includes('checkpoint')) {
+      console.warn(`[FB_SCRAPER] Redirected to login/checkpoint for ${targetUrl}`);
+      return { pageName: 'Facebook Fanpage', avatarUrl: null, posts: [] };
+    }
 
     // Close any popup dialogs/cookie banners
     try {
@@ -258,14 +283,20 @@ export async function scrapeFacebookWithPlaywright(
         }
 
         arts.forEach((art, artIdx) => {
+          const artAria = (art.getAttribute('aria-label') || '').toLowerCase();
+          if (artAria.includes('bình luận') || artAria.includes('comment')) return;
+
           // Find permalink anchor
           const links = Array.from(art.querySelectorAll('a'))
             .map((a) => (a as HTMLAnchorElement).href)
             .filter(
               (h) =>
                 (h.includes('/posts/') ||
+                  h.includes('/permalink/') ||
                   h.includes('/photos/') ||
                   h.includes('/videos/') ||
+                  h.includes('/reel/') ||
+                  h.includes('/reels/') ||
                   h.includes('permalink.php') ||
                   h.includes('story_fbid')) &&
                 !h.includes('comment_id') &&
@@ -357,8 +388,11 @@ export async function scrapeFacebookWithPlaywright(
             const h = (a as HTMLAnchorElement).href || '';
             return (
               h.includes('/posts/') ||
+              h.includes('/permalink/') ||
               h.includes('/videos/') ||
               h.includes('/photos/') ||
+              h.includes('/reel/') ||
+              h.includes('/reels/') ||
               h.includes('permalink.php') ||
               h.includes('story_fbid')
             );
@@ -420,6 +454,7 @@ export async function scrapeFacebookWithPlaywright(
         const isPostLink = cleanLink &&
                            cleanLink !== targetUrl &&
                            (cleanLink.includes('/posts/') ||
+                            cleanLink.includes('/permalink/') ||
                             cleanLink.includes('/photos/') ||
                             cleanLink.includes('/videos/') ||
                             cleanLink.includes('/reel/') ||
@@ -439,7 +474,7 @@ export async function scrapeFacebookWithPlaywright(
 
           // Extract ID from link or fallback
           let postId = '';
-          const matchId = cleanLink.match(/\/(posts|photos|videos|reel|reels)\/([^/?#]+)/i);
+          const matchId = cleanLink.match(/\/(posts|permalink|photos|videos|reel|reels)\/([^/?#]+)/i);
           if (matchId) {
             postId = matchId[2];
           } else {

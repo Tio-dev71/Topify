@@ -4,7 +4,7 @@ const fs = require('fs');
 const os = require('os');
 const { execSync } = require('child_process');
 const { runPlaywrightLogin, activeBrowsers, latestScreenshots } = require('./playwright-runner');
-const { startAutomationTask, stopTask, getRunningTasks } = require('./automation-runner');
+const { startAutomationTask, stopTask, getRunningTasks, scanFacebookPostsLocal } = require('./automation-runner');
 
 // Đăng ký custom protocol topify:// cho desktop deep linking (OAuth callback, etc.)
 if (process.defaultApp) {
@@ -324,6 +324,16 @@ ipcMain.handle('get-running-automation-tasks', async () => {
     return { success: true, runningTaskIds: list };
   } catch (error) {
     return { success: false, runningTaskIds: [] };
+  }
+});
+
+ipcMain.handle('scan-facebook-posts', async (event, scanData) => {
+  try {
+    console.log('[Electron IPC] Quét bài viết Facebook cục bộ cho:', scanData?.targetUrl);
+    return await scanFacebookPostsLocal(scanData || {});
+  } catch (error) {
+    console.error('[Electron IPC] Lỗi scan-facebook-posts:', error.message);
+    return { success: false, posts: [], error: error.message };
   }
 });
 

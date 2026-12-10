@@ -849,4 +849,343 @@ async function startAutomationTask(taskData) {
   }
 }
 
-module.exports = { startAutomationTask, stopTask, getRunningTasks };
+function buildScanNavigationUrl(rawUrl) {
+  let clean = String(rawUrl || '').trim();
+  if (!clean) return '';
+  if (!clean.startsWith('http://') && !clean.startsWith('https://')) {
+    clean = `https://www.facebook.com/${clean.replace(/^\/+/, '')}`;
+  }
+  try {
+    const parsed = new URL(clean);
+    if (parsed.pathname.includes('/groups/')) {
+      const m = parsed.pathname.match(/\/groups\/([^/?#]+)/i);
+      const slug = m ? m[1] : '';
+      const base = slug ? `https://www.facebook.com/groups/${slug}/` : `${parsed.origin}${parsed.pathname}`;
+      return `${base}?sorting_setting=CHRONOLOGICAL`;
+    }
+    return `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, '') + '/';
+  } catch {
+    return clean;
+  }
+}
+
+function cleanScannedPostUrl(rawUrl, fallbackBaseUrl) {
+  if (!rawUrl) return fallbackBaseUrl;
+  try {
+    const parsed = new URL(rawUrl, fallbackBaseUrl);
+    const storyFbid = parsed.searchParams.get('story_fbid') || parsed.searchParams.get('fbid');
+    const entityId = parsed.searchParams.get('id');
+
+    if (
+      parsed.pathname.includes('permalink.php') ||
+      parsed.pathname.includes('story.php') ||
+      parsed.pathname.includes('photo.php') ||
+      storyFbid !== null
+    ) {
+      const retained = [];
+      if (storyFbid) retained.push(`story_fbid=${encodeURIComponent(storyFbid)}`);
+      if (entityId && entityId !== storyFbid) retained.push(`id=${encodeURIComponent(entityId)}`);
+      return `${parsed.origin}${parsed.pathname}${retained.length > 0 ? '?' + retained.join('&') : ''}`;
+    }
+
+    parsed.search = '';
+    parsed.hash = '';
+    return parsed.toString();
+  } catch {
+    return String(rawUrl).split('?')[0];
+  }
+}
+
+async function extractPostsFromLoadedPage(page, baseUrl, limit = 5) {
+  const collected = [];
+  const seenKeys = new Set();
+
+  const rawTitle = await page.title().catch(() => '');
+  const cleanPageName = rawTitle.replace(/\s*\|\s*Facebook$/i, '').trim() || 'Facebook';
+
+  const avatarUrl = await page.evaluate(() => {
+    const img = document.querySelector('image[*|href], svg image, div[role="main"] img');
+    if (!img) return null;
+    return img.getAttribute('xlink:href') || img.src || null;
+  }).catch(() => null);
+
+  for (let scroll = 0; scroll < 5; scroll++) {
+    if (page.url().includes('/login') || page.url().includes('checkpoint')) {
+      break;
+    }
+
+    const articles = await page.evaluate(() => {
+      const items = [];
+      const arts = Array.from(document.querySelectorAll('div[role="article"]'));
+
+      for (const art of arts) {
+        const artAria = (art.getAttribute('aria-label') || '').toLowerCase();
+        if (artAria.includes('bình luận') || artAria.includes('comment')) continue;
+
+        const links = Array.from(art.querySelectorAll('a'))
+          .map((a) => a.href)
+          .filter(
+            (h) =>
+              h &&
+              (h.includes('/posts/') ||
+                h.includes('/permalink/') ||
+                h.includes('/photos/') ||
+                h.includes('/videos/') ||
+                h.includes('/reel/') ||
+                h.includes('/reels/') ||
+                h.includes('permalink.php') ||
+                h.includes('story_fbid')) &&
+              !h.includes('comment_id') &&
+              !h.includes('reply_comment_id')
+          );
+
+        if (links.length === 0) continue;
+
+        const textNodes = Array.from(art.querySelectorAll('div[dir="auto"]'))
+          .map((e) => (e.textContent || '').trim())
+          .filter((t) => t.length > 5);
+
+        const uniqueTexts = [];
+        for (const t of textNodes) {
+          if (!uniqueTexts.some((u) => u.includes(t) || t.includes(u))) {
+            uniqueTexts.push(t);
+          }
+        }
+        const content = uniqueTexts.join('\n\n');
+
+        const imgs = Array.from(art.querySelectorAll('img'))
+          .map((img) => img.src)
+          .filter((s) => s && s.startsWith('https://') && !s.includes('emoji.php') && !s.includes('rsrc.php') && !s.includes('static.xx.fbcdn'));
+
+        items.push({
+          mainLink: links[0],
+          content: content || 'Bài viết trên Facebook',
+          mediaUrl: imgs[0] || null,
+        });
+      }
+      return items;
+    }).catch(() => []);
+
+    for (const item of articles) {
+      const cleanLink = cleanScannedPostUrl(item.mainLink, baseUrl);
+      const isPostLink =
+        cleanLink &&
+        cleanLink !== baseUrl &&
+        (cleanLink.includes('/posts/') ||
+          cleanLink.includes('/permalink/') ||
+          cleanLink.includes('/photos/') ||
+          cleanLink.includes('/videos/') ||
+          cleanLink.includes('/reel/') ||
+          cleanLink.includes('/reels/') ||
+          cleanLink.includes('permalink.php') ||
+          cleanLink.includes('story_fbid'));
+
+      if (!isPostLink || seenKeys.has(cleanLink)) continue;
+      seenKeys.add(cleanLink);
+
+      const matchId = cleanLink.match(/\/(posts|permalink|photos|videos|reel|reels)\/([^/?#]+)/i);
+      const postId = matchId ? matchId[2] : `fb_local_${Date.now()}_${collected.length + 1}`;
+
+      collected.push({
+        id: postId,
+        externalId: postId,
+        url: cleanLink,
+        content: item.content,
+        mediaUrl: item.mediaUrl,
+        likesCount: 0,
+        commentsCount: 0,
+        sharesCount: 0,
+        postedAt: new Date().toISOString(),
+      });
+
+      if (collected.length >= limit) break;
+    }
+
+    if (collected.length >= limit) break;
+    await page.mouse.wheel(0, 1600).catch(() => {});
+    await safeWait(page, 1800);
+  }
+
+  return {
+    pageName: cleanPageName,
+    avatarUrl,
+    posts: collected.slice(0, limit),
+  };
+}
+
+/**
+ * Quét bài viết mới trực tiếp từ trình duyệt Playwright cục bộ (IP dân cư / Profile LIVE).
+ * Ưu tiên chạy ẩn nhẹ nhàng (headless), nếu Group yêu cầu đăng nhập sẽ mượn 1 nick LIVE đã có sẵn phiên.
+ */
+async function scanFacebookPostsLocal({ targetUrl, limit = 5, accounts = [], authToken, workspaceId } = {}) {
+  const navUrl = buildScanNavigationUrl(targetUrl);
+  if (!navUrl) {
+    return { success: false, posts: [], error: 'URL mục tiêu không hợp lệ' };
+  }
+
+  console.log(`[LocalScan] Bắt đầu quét bài viết cục bộ cho: ${navUrl}`);
+
+  // Tier 1: Mở trình duyệt sạch headless bằng IP máy người dùng (nhanh, không đụng vào profile nick)
+  let anonymousBrowser = null;
+  try {
+    const launchOpts = {
+      headless: true,
+      args: [
+        '--no-sandbox',
+        '--disable-setuid-sandbox',
+        '--disable-dev-shm-usage',
+        '--disable-blink-features=AutomationControlled',
+      ],
+    };
+    try {
+      anonymousBrowser = await chromium.launch({ ...launchOpts, channel: 'chrome' });
+    } catch {
+      anonymousBrowser = await chromium.launch(launchOpts);
+    }
+
+    const fp = generateFingerprint();
+    const ctx = await anonymousBrowser.newContext({
+      viewport: { width: 1280, height: 1800 },
+      userAgent: fp.userAgent,
+      locale: 'vi-VN',
+      timezoneId: 'Asia/Ho_Chi_Minh',
+    });
+    const page = await ctx.newPage();
+    await page.goto(navUrl, { waitUntil: 'domcontentloaded', timeout: 25000 });
+    await safeWait(page, 2500);
+    await dismissFacebookPopups(page);
+
+    if (!page.url().includes('/login') && !page.url().includes('checkpoint')) {
+      const res = await extractPostsFromLoadedPage(page, navUrl, limit);
+      if (res.posts.length > 0) {
+        console.log(`[LocalScan] ✅ Quét thành công ${res.posts.length} bài qua Playwright cục bộ (anonymous).`);
+        return {
+          success: true,
+          pageName: res.pageName,
+          avatarUrl: res.avatarUrl,
+          posts: res.posts,
+          source: 'local_playwright',
+        };
+      }
+    } else {
+      console.log(`[LocalScan] Facebook yêu cầu đăng nhập (${page.url()}), chuyển sang thử bằng profile nick LIVE...`);
+    }
+  } catch (err) {
+    console.warn('[LocalScan] Lỗi Tier 1 (anonymous):', err.message);
+  } finally {
+    if (anonymousBrowser) {
+      await anonymousBrowser.close().catch(() => {});
+    }
+  }
+
+  // Tier 2: Group riêng tư / yêu cầu đăng nhập -> mượn 1 nick LIVE (ưu tiên nick đang mở sẵn hoặc đã có profile cục bộ)
+  const liveAccounts = Array.isArray(accounts)
+    ? accounts.filter((a) => a && (a.status === 'LIVE' || a.status === 'ACTIVE'))
+    : [];
+
+  if (liveAccounts.length === 0) {
+    return { success: false, posts: [], error: 'Không quét được bài (Group yêu cầu đăng nhập và chưa có nick LIVE).' };
+  }
+
+  // Chọn nick đang mở sẵn trước; nếu không có thì chọn nick đã có thư mục profile cục bộ
+  let chosenAcc = liveAccounts.find((a) => {
+    const pid = a.profileId || a.id || (a.uid ? `profile_${a.uid}` : '');
+    return pid && activeBrowsers.has(pid);
+  });
+  if (!chosenAcc) {
+    chosenAcc = liveAccounts.find((a) => {
+      const pid = a.profileId || a.id || (a.uid ? `profile_${a.uid}` : '');
+      const dir = pid ? path.join(os.homedir(), '.autopost', 'profiles', pid) : '';
+      return dir && fs.existsSync(dir);
+    }) || liveAccounts[0];
+  }
+
+  const safeProfileId = chosenAcc.profileId || chosenAcc.id || (chosenAcc.uid ? `profile_${chosenAcc.uid}` : `profile_${Date.now()}`);
+  let browser = activeBrowsers.get(safeProfileId);
+  let openedTempBrowser = false;
+
+  try {
+    if (!browser) {
+      const userDataDir = path.join(os.homedir(), '.autopost', 'profiles', safeProfileId);
+      const deviceProfile = getOrCreateDeviceProfile(safeProfileId, userDataDir);
+      cleanStaleLockFiles(userDataDir);
+
+      let proxyCleanup = null;
+      const opts = {
+        headless: true,
+        args: [
+          '--no-sandbox',
+          '--disable-blink-features=AutomationControlled',
+          '--disable-notifications',
+        ],
+        viewport: { width: 1280, height: 1800 },
+        userAgent: deviceProfile.userAgent,
+        locale: deviceProfile.locale || 'vi-VN',
+        timezoneId: deviceProfile.timezoneId || 'Asia/Ho_Chi_Minh',
+      };
+
+      if (chosenAcc.proxy) {
+        const { proxyOptions, cleanup } = await prepareProxyForBrowser(chosenAcc.proxy, safeProfileId);
+        if (proxyOptions) {
+          opts.proxy = proxyOptions;
+          proxyCleanup = cleanup;
+        }
+      }
+
+      try {
+        try {
+          browser = await chromium.launchPersistentContext(userDataDir, { ...opts, channel: 'chrome' });
+        } catch {
+          const fallbackOpts = { ...opts };
+          delete fallbackOpts.channel;
+          browser = await chromium.launchPersistentContext(userDataDir, fallbackOpts);
+        }
+      } catch (launchErr) {
+        if (proxyCleanup) await proxyCleanup().catch(() => {});
+        throw launchErr;
+      }
+
+      browser._proxyCleanup = proxyCleanup;
+      await injectDeviceFingerprint(browser, deviceProfile);
+      openedTempBrowser = true;
+    }
+
+    const page = await browser.newPage();
+    try {
+      await ensureFacebookAuthenticated(browser, page, chosenAcc, safeProfileId, { authToken, workspaceId });
+      await page.goto(navUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
+      await safeWait(page, 2500);
+      await dismissFacebookPopups(page);
+
+      if (page.url().includes('/login') || page.url().includes('checkpoint')) {
+        return { success: false, posts: [], error: 'Tài khoản chưa đăng nhập được để xem Group này.' };
+      }
+
+      const res = await extractPostsFromLoadedPage(page, navUrl, limit);
+      if (res.posts.length > 0) {
+        console.log(`[LocalScan] ✅ Quét thành công ${res.posts.length} bài qua profile [${safeProfileId}].`);
+        return {
+          success: true,
+          pageName: res.pageName,
+          avatarUrl: res.avatarUrl,
+          posts: res.posts,
+          source: 'local_playwright_auth',
+        };
+      }
+      return { success: false, posts: [], error: 'Không tìm thấy bài viết mới nào trong trang/nhóm.' };
+    } finally {
+      await page.close().catch(() => {});
+    }
+  } catch (err) {
+    console.warn('[LocalScan] Lỗi Tier 2 (authenticated):', err.message);
+    return { success: false, posts: [], error: err.message };
+  } finally {
+    if (openedTempBrowser && browser) {
+      const cleanup = browser._proxyCleanup;
+      await browser.close().catch(() => {});
+      if (cleanup) await cleanup().catch(() => {});
+    }
+  }
+}
+
+module.exports = { startAutomationTask, stopTask, getRunningTasks, scanFacebookPostsLocal };

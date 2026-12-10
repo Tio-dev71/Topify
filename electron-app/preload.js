@@ -5,6 +5,7 @@ contextBridge.exposeInMainWorld('electron', {
   startAutomationTask: (taskData) => ipcRenderer.invoke('start-automation-task', taskData),
   stopAutomationTask: (data) => ipcRenderer.invoke('stop-automation-task', data),
   getRunningAutomationTasks: () => ipcRenderer.invoke('get-running-automation-tasks'),
+  scanFacebookPosts: (data) => ipcRenderer.invoke('scan-facebook-posts', data),
   getActiveBrowsers: () => ipcRenderer.invoke('get-active-browsers'),
   closeActiveBrowser: (profileId) => ipcRenderer.invoke('close-active-browser', profileId),
   downloadFile: (data) => ipcRenderer.invoke('download-file', data),
