@@ -319,230 +319,141 @@ async function safePageEvaluate(page, pageFunction, ...args) {
   }
 }
 
-async function checkAndSolveImageCaptcha(page) {
+/**
+ * Build unified browser launch options without automation flags or stale User-Agent mismatches.
+ */
+function buildPlaywrightLaunchOptions(deviceProfile = {}, proxyOptions = null, extraOpts = {}) {
+  const args = [
+    '--disable-notifications',
+    '--disable-save-password-bubble',
+    '--password-store=basic',
+    '--disable-features=PasswordManager,PasswordManagerOnboarding,CredentialManagementAPI,AutofillServerCommunication',
+    '--start-maximized',
+    '--disable-blink-features=AutomationControlled',
+    '--no-default-browser-check',
+    '--no-first-run',
+    '--enforce-webrtc-ip-permission-check',
+    '--force-webrtc-ip-handling-policy=default_public_interface_only',
+    '--webrtc-ip-handling-policy=disable_non_proxied_udp',
+  ];
+
+  if (process.platform === 'linux') {
+    args.push('--no-sandbox', '--disable-setuid-sandbox');
+  }
+
+  const options = {
+    headless: Boolean(extraOpts.headless),
+    ignoreDefaultArgs: ['--enable-automation'],
+    args,
+    viewport: extraOpts.viewport !== undefined ? extraOpts.viewport : null,
+    locale: deviceProfile?.locale || 'vi-VN',
+    timezoneId: deviceProfile?.timezoneId || 'Asia/Ho_Chi_Minh',
+  };
+
+  if (proxyOptions) {
+    options.proxy = proxyOptions;
+  }
+
+  return options;
+}
+
+/**
+ * Type into an input field with natural keystroke delays so Meta telemetry does not see 0ms bot fills.
+ */
+async function humanTypeIntoInput(page, locator, text) {
+  if (!locator || !text) return false;
   try {
-    const captchaImg = page.locator('img[src*="/captcha/"], img[src*="captcha"]').first();
-    const captchaInput = page.locator('input[name="captcha_response"], input[name="captcha_answer"]').first();
+    const visible = await locator.isVisible({ timeout: 2500 }).catch(() => false);
+    if (!visible) return false;
 
-    if (await captchaImg.isVisible({ timeout: 2000 }).catch(() => false) &&
-      await captchaInput.isVisible({ timeout: 1000 }).catch(() => false)) {
-      console.log('[Playwright] Phát hiện Image Captcha! Bắt đầu giải mã...');
+    await locator.click({ timeout: 3000 }).catch(() => {});
+    await page.waitForTimeout(120 + Math.random() * 140);
 
-      const buffer = await captchaImg.screenshot();
-      const base64Image = buffer.toString('base64');
-
-      const token = await captchaSolver.solveImageCaptcha(base64Image);
-
-      if (token) {
-        console.log('[Playwright] Giải Image Captcha thành công, điền kết quả...');
-        await captchaInput.fill(token);
-
-        const submitBtn = page.locator('button:has-text("Gửi"), button:has-text("Submit"), button:has-text("Tiếp tục"), button[type="submit"]').first();
-        if (await submitBtn.isVisible({ timeout: 2000 }).catch(() => false)) {
-          await submitBtn.click({ force: true });
-          await page.waitForTimeout(5000);
-        }
-        return true;
-      }
-    } else {
-      console.log(`[Playwright] Không tìm thấy Image Captcha trên trang: ${page.url()}`);
+    const existingVal = await locator.inputValue().catch(() => '');
+    if (existingVal) {
+      const modKey = process.platform === 'darwin' ? 'Meta' : 'Control';
+      await page.keyboard.press(`${modKey}+A`).catch(() => {});
+      await page.keyboard.press('Backspace').catch(() => {});
+      await page.waitForTimeout(80);
     }
+
+    for (const ch of String(text)) {
+      await page.keyboard.type(ch, { delay: 32 + Math.floor(Math.random() * 55) });
+    }
+    return true;
   } catch (e) {
-    console.error('[Playwright] Lỗi giải Image Captcha:', e);
+    return false;
+  }
+}
+
+/**
+ * Detect whether the current page is gated by a CAPTCHA or anti-bot human verification challenge
+ * (e.g. Google reCAPTCHA Enterprise on Meta two_step_verification, Arkose FunCaptcha, or image captcha).
+ * Never clicks, waits out, or attempts to bypass the challenge.
+ */
+async function detectHumanVerificationGate(page) {
+  try {
+    const url = page.url();
+    const frameFound = page.frames().some((f) => {
+      const u = (f.url() || '').toLowerCase();
+      return (
+        u.includes('recaptcha') ||
+        u.includes('arkoselabs') ||
+        u.includes('funcaptcha') ||
+        u.includes('hcaptcha')
+      );
+    });
+
+    const domCheck = await safePageEvaluate(page, () => {
+      const hasCaptchaEl = Boolean(
+        document.querySelector(
+          'iframe[src*="recaptcha"], .g-recaptcha, #arkose-captcha, iframe[src*="arkose"], iframe[src*="funcaptcha"], img[src*="/captcha/"]'
+        )
+      );
+      const bodyText = (document.body ? document.body.innerText : '').toLowerCase();
+      const hasRecaptchaText =
+        bodyText.includes('tôi không phải là người máy') ||
+        bodyText.includes("i'm not a robot") ||
+        bodyText.includes('recaptcha enterprise') ||
+        bodyText.includes('chống lại hành vi có hại') ||
+        bodyText.includes('arkose labs') ||
+        bodyText.includes('matchkey');
+
+      const has2FAInput = Array.from(
+        document.querySelectorAll(
+          'input[name="approvals_code"], #approvals_code, input[inputmode="numeric"], input[autocomplete="one-time-code"], input[type="tel"], input[type="number"]'
+        )
+      ).some((el) => {
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0 && !el.disabled;
+      });
+
+      return { hasCaptchaEl, hasRecaptchaText, has2FAInput };
+    }).catch(() => ({ hasCaptchaEl: false, hasRecaptchaText: false, has2FAInput: false }));
+
+    const isBlockedByCaptcha = Boolean(frameFound || domCheck?.hasCaptchaEl || domCheck?.hasRecaptchaText);
+    return {
+      isBlockedByCaptcha,
+      has2FAInput: Boolean(domCheck?.has2FAInput),
+      url,
+    };
+  } catch (e) {
+    return { isBlockedByCaptcha: false, has2FAInput: false, url: '' };
+  }
+}
+
+async function checkAndSolveImageCaptcha(page) {
+  const gate = await detectHumanVerificationGate(page);
+  if (gate.isBlockedByCaptcha) {
+    console.warn(`[Playwright] Phát hiện thử thách CAPTCHA trên trang (${gate.url}) — dừng tự động hóa để người dùng tự xác minh trên cửa sổ Chrome.`);
   }
   return false;
 }
 
 async function checkAndSolveFunCaptcha(page) {
-  try {
-    // 1. Kiểm tra xem trang có Arkose / FunCaptcha / MatchKey không
-    const arkoseStatus = await safePageEvaluate(page, () => {
-      const arkoseEl = document.querySelector('#arkose-captcha, iframe[src*="arkose"], iframe[src*="funcaptcha"], iframe[id*="arkose"]');
-      const isElVisible = arkoseEl && (arkoseEl.offsetParent !== null || arkoseEl.offsetWidth > 0 || arkoseEl.offsetHeight > 0);
-
-      const bodyText = document.body ? document.body.innerText : '';
-      const textHasArkose = bodyText.includes('Arkose Labs') ||
-        bodyText.includes('MatchKey') ||
-        bodyText.includes('quy trình kiểm tra bảo mật') ||
-        bodyText.includes('kiểm tra bảo mật') ||
-        bodyText.includes('thử thách này') ||
-        bodyText.includes('chống lại hành vi có hại');
-
-      return {
-        detected: Boolean(arkoseEl || textHasArkose),
-        isElVisible: Boolean(isElVisible),
-        hasText: textHasArkose,
-        iframeSrc: arkoseEl ? arkoseEl.getAttribute('src') : null,
-        iframeId: arkoseEl ? arkoseEl.id : null,
-      };
-    });
-
-    // Cũng kiểm tra các frame của Playwright
-    let arkoseFrameFound = false;
-    for (const frame of page.frames()) {
-      const u = frame.url();
-      if (u.includes('arkoselabs') || u.includes('funcaptcha')) {
-        arkoseFrameFound = true;
-        break;
-      }
-    }
-
-    const hasArkose = arkoseStatus?.detected || arkoseFrameFound;
-
-    if (!hasArkose) {
-      console.log(`[Playwright] Không tìm thấy FunCaptcha trên trang: ${page.url()}`);
-      return false;
-    }
-
-    console.log('[Playwright] ⚠️ PHÁT HIỆN THỬ THÁCH BẢO MẬT ARKOSE CAPTCHA (MatchKey / FunCaptcha)!');
-    console.log(`[Playwright] Chi tiết phát hiện: Element=${arkoseStatus?.isElVisible}, Text=${arkoseStatus?.hasText}, Frame=${arkoseFrameFound}, ID=${arkoseStatus?.iframeId}`);
-
-    // Đưa cửa sổ trình duyệt lên trên cùng để người dùng thấy rõ
-    await page.bringToFront().catch(() => { });
-
-    // Trích xuất Public Key và Blob từ các frames hoặc network nếu có
-    let publicKey = null;
-    let serviceUrl = 'https://client-api.arkoselabs.com';
-    let blob = null;
-
-    for (const frame of page.frames()) {
-      const fUrl = frame.url();
-      if (fUrl.includes('arkoselabs') || fUrl.includes('funcaptcha')) {
-        try {
-          const u = new URL(fUrl);
-          publicKey = u.searchParams.get('public_key') || u.searchParams.get('pkey');
-          if (!publicKey) {
-            const match = u.pathname.match(/\/v2\/([A-Z0-9-]+)\//i) || u.pathname.match(/\/fc\/gc\/\?.*(?:\?|&)public_key=([A-Z0-9-]+)/i);
-            if (match && match[1]) publicKey = match[1];
-          }
-          blob = u.searchParams.get('blob') || u.searchParams.get('data[blob]');
-          serviceUrl = u.origin;
-          if (publicKey) break;
-        } catch (e) { }
-      }
-    }
-
-    if (!publicKey) {
-      // Thử tìm trong DOM
-      try {
-        const domData = await safePageEvaluate(page, () => {
-          const pkeyAttr = document.querySelector('[data-pkey]')?.getAttribute('data-pkey');
-          const blobInput = document.querySelector('input[name="data[blob]"], input[name="blob"], #arkose-blob');
-          return { pkey: pkeyAttr, blob: blobInput ? blobInput.value : null };
-        });
-        if (domData?.pkey) publicKey = domData.pkey;
-        if (domData?.blob) blob = domData.blob;
-      } catch (e) { }
-    }
-
-    let solverPromise = null;
-    if (publicKey) {
-      console.log(`[Playwright] Trích xuất Public Key: ${publicKey}, Blob: ${blob ? 'Có' : 'Không'}`);
-      console.log('[Playwright] Đang gửi yêu cầu giải FunCaptcha đến 2Captcha...');
-      solverPromise = captchaSolver.solveFunCaptcha(publicKey, page.url(), serviceUrl, blob)
-        .then(token => {
-          console.log('[Playwright] 2Captcha đã trả lời token thành công!');
-          return token;
-        })
-        .catch(err => {
-          console.warn(`[Playwright] 2Captcha không giải được Arkose: ${err.message}`);
-          return null;
-        });
-    }
-
-    console.log('================================================================');
-    console.log('👉 HÃY CHUYỂN SANG CỬA SỔ TRÌNH DUYỆT CHROME ĐANG MỞ ĐỂ GIẢI CAPTCHA:');
-    console.log('   1. Bấm các mũi tên trái/phải để ghép biểu tượng vào đúng quỹ đạo.');
-    console.log('   2. Bấm nút "Gửi" màu xanh cho đủ 10 hình.');
-    console.log('   3. Ngay khi bạn gửi xong, script sẽ TỰ ĐỘNG nhận diện và nhập mã 2FA!');
-    console.log('================================================================');
-
-    // Chờ tối đa 180s (mỗi 2s kiểm tra trạng thái 1 lần)
-    const startTime = Date.now();
-    const maxWaitMs = 180000;
-    let loopCount = 0;
-
-    while (Date.now() - startTime < maxWaitMs) {
-      if (page.isClosed()) return false;
-      loopCount++;
-
-      // Log đếm ngược mỗi 10 giây để người dùng biết hệ thống vẫn đang lắng nghe
-      if (loopCount % 5 === 0) {
-        const remainingSec = Math.max(0, Math.round((maxWaitMs - (Date.now() - startTime)) / 1000));
-        console.log(`[Playwright] ⏳ Đang chờ hoàn thành thử thách trên Chrome... (còn lại ${remainingSec}s)`);
-      }
-
-      // Nếu 2captcha trả về token, thử chèn token vào
-      if (solverPromise) {
-        const token = await Promise.race([solverPromise, Promise.resolve('NOT_YET')]);
-        if (token && token !== 'NOT_YET') {
-          console.log('[Playwright] Đang chèn token từ 2Captcha vào trang...');
-          await safePageEvaluate(page, (tok) => {
-            const fcInput = document.getElementById('fc-token') || document.querySelector('[name="fc-token"]') || document.querySelector('input[name="captcha_response"]');
-            if (fcInput) fcInput.value = tok;
-            document.querySelectorAll('input[name="captcha_response"], input[name="captcha_response_token"]').forEach(el => el.value = tok);
-          }, token);
-
-          const submitBtn = page.locator('button:has-text("Gửi"), button:has-text("Submit"), button:has-text("Tiếp tục"), button[type="submit"]').first();
-          if (await submitBtn.isVisible({ timeout: 1500 }).catch(() => false)) {
-            await submitBtn.click({ force: true }).catch(() => { });
-          }
-          solverPromise = null;
-        }
-      }
-
-      // Kiểm tra xem captcha đã biến mất chưa hoặc trang đã chuyển hướng
-      const checkStatus = await safePageEvaluate(page, () => {
-        const arkose = document.querySelector('#arkose-captcha, iframe[src*="arkose"], iframe[src*="funcaptcha"]');
-        const isArkoseVisible = arkose && arkose.offsetParent !== null;
-
-        const body = document.body ? document.body.innerText : '';
-        const hasArkoseText = body.includes('quy trình kiểm tra bảo mật') || body.includes('MatchKey') || body.includes('thử thách này');
-
-        // Kiểm tra xem đã có ô nhập mã 2FA xuất hiện chưa
-        const visibleInputs = Array.from(document.querySelectorAll('input:not([type="hidden"]):not([type="submit"]):not([type="checkbox"])')).filter(el => {
-          const r = el.getBoundingClientRect();
-          return r.width > 0 && r.height > 0;
-        });
-
-        return {
-          arkoseGone: !isArkoseVisible && !hasArkoseText,
-          hasVisibleInputs: visibleInputs.length > 0,
-          currentUrl: window.location.href,
-        };
-      });
-
-      // Kiểm tra cookies xem đã đăng nhập chưa
-      let isLoggedIn = false;
-      try {
-        const cookies = await page.context().cookies('https://www.facebook.com');
-        isLoggedIn = cookies.some(c => c.name === 'c_user');
-      } catch (e) { }
-
-      if (isLoggedIn) {
-        console.log('[Playwright] ✅ Đã đăng nhập thành công sau khi hoàn thành Captcha (phát hiện cookie c_user)!');
-        return true;
-      }
-
-      if (checkStatus?.hasVisibleInputs) {
-        console.log('[Playwright] ✅ Đã vượt qua Arkose Captcha! Ô nhập mã 2FA đã xuất hiện.');
-        await page.waitForTimeout(2000);
-        return true;
-      }
-
-      if (checkStatus?.arkoseGone && !page.url().includes('flow=pre_authentication')) {
-        console.log('[Playwright] ✅ Arkose Captcha đã hoàn thành và biến mất khỏi trang.');
-        await page.waitForTimeout(3000);
-        return true;
-      }
-
-      await page.waitForTimeout(2000);
-    }
-
-    console.warn('[Playwright] ⚠️ Hết thời gian chờ giải Arkose Captcha (180s).');
-    return false;
-  } catch (e) {
-    console.error('[Playwright] Lỗi trong quá trình xử lý FunCaptcha:', e);
+  const gate = await detectHumanVerificationGate(page);
+  if (gate.isBlockedByCaptcha) {
+    console.warn(`[Playwright] Phát hiện thử thách CAPTCHA / xác minh con người (${gate.url}) — không tự động giải/vượt CAPTCHA.`);
   }
   return false;
 }
@@ -757,38 +668,16 @@ async function runPlaywrightLogin(accountData) {
     let currentProxyCleanup = null;
 
     const buildLaunchOptions = async (proxyString) => {
-      const options = {
-        headless: false,
-        args: [
-          '--disable-notifications',
-          '--disable-save-password-bubble',
-          '--password-store=basic',
-          '--disable-features=PasswordManager,PasswordManagerOnboarding,CredentialManagementAPI,AutofillServerCommunication',
-          '--start-maximized',
-          '--disable-blink-features=AutomationControlled',
-          '--disable-infobars',
-          '--no-sandbox',
-          '--no-default-browser-check',
-          '--no-first-run',
-          '--enforce-webrtc-ip-permission-check',
-          '--force-webrtc-ip-handling-policy=default_public_interface_only',
-          '--webrtc-ip-handling-policy=disable_non_proxied_udp',
-        ],
-        viewport: null,
-        userAgent: deviceProfile.userAgent,
-        locale: deviceProfile.locale || 'vi-VN',
-        timezoneId: deviceProfile.timezoneId || 'Asia/Ho_Chi_Minh'
-      };
-
+      let proxyOptions = null;
       if (proxyString) {
-        const { proxyOptions, cleanup } = await prepareProxyForBrowser(proxyString, safeProfileId);
-        if (proxyOptions) {
-          options.proxy = proxyOptions;
+        const { proxyOptions: resolvedProxy, cleanup } = await prepareProxyForBrowser(proxyString, safeProfileId);
+        if (resolvedProxy) {
+          proxyOptions = resolvedProxy;
           currentProxyCleanup = cleanup;
         }
       }
 
-      return options;
+      return buildPlaywrightLaunchOptions(deviceProfile, proxyOptions, { headless: false, viewport: null });
     };
 
     const launchBrowserInstance = async (opts) => {
@@ -920,8 +809,8 @@ async function runPlaywrightLogin(accountData) {
     const isDirectPassVisible = await passInputDirect.isVisible({ timeout: 2000 }).catch(() => false);
 
     if (isDirectPassVisible) {
-      console.log(`[Playwright] Nhập mật khẩu cho tài khoản đã lưu ${uid}...`);
-      await passInputDirect.fill(password, { timeout: 3000 }).catch(() => { });
+      console.log(`[Playwright] Nhập mật khẩu theo thao tác người thật cho tài khoản đã lưu ${uid}...`);
+      await humanTypeIntoInput(page, passInputDirect, password);
     }
 
     let emailInput = page.locator('input[name="email"], #email').first();
@@ -945,11 +834,11 @@ async function runPlaywrightLogin(accountData) {
     }
 
     if (hasEmail) {
-      console.log(`[Playwright] Điền tài khoản và mật khẩu cho UID ${uid}...`);
-      await emailInput.fill(uid).catch(() => { });
-      await page.waitForTimeout(300);
+      console.log(`[Playwright] Nhập tài khoản và mật khẩu tự nhiên cho UID ${uid}...`);
+      await humanTypeIntoInput(page, emailInput, uid);
+      await page.waitForTimeout(450 + Math.random() * 400);
       const passInput = page.locator('input[name="pass"], #pass').first();
-      await passInput.fill(password, { timeout: 3000 }).catch(e => console.log('[Playwright] Bỏ qua điền mật khẩu do trang đang chuyển hướng.'));
+      await humanTypeIntoInput(page, passInput, password);
     } else {
       const continueBtn = page.locator(
         'div[role="button"]:has-text("Continue"), ' +
@@ -963,7 +852,7 @@ async function runPlaywrightLogin(accountData) {
         await continueBtn.click().catch(() => { });
         await page.waitForSelector('input[type="password"], input[name="pass"], #pass', { timeout: 5000 }).catch(() => { });
         const passInput = page.locator('input[type="password"], input[name="pass"], #pass').first();
-        await passInput.fill(password, { timeout: 3000 }).catch(() => { });
+        await humanTypeIntoInput(page, passInput, password);
       } else {
         // Fallback: chuyển đến trang login trực tiếp
         console.log('[Playwright] Chuyển đến facebook.com/login/...');
@@ -971,17 +860,17 @@ async function runPlaywrightLogin(accountData) {
         await page.waitForTimeout(2000);
         emailInput = page.locator('input[name="email"], #email').first();
         if (await emailInput.isVisible({ timeout: 5000 }).catch(() => false)) {
-          await emailInput.fill(uid).catch(() => { });
-          await page.waitForTimeout(300);
+          await humanTypeIntoInput(page, emailInput, uid);
+          await page.waitForTimeout(450 + Math.random() * 400);
           const passInput = page.locator('input[type="password"], input[name="pass"], #pass').first();
-          await passInput.fill(password, { timeout: 3000 }).catch(() => { });
+          await humanTypeIntoInput(page, passInput, password);
         }
       }
     }
 
-    await page.waitForTimeout(500);
+    await page.waitForTimeout(700 + Math.random() * 400);
 
-    // Bấm nút đăng nhập
+    // Bấm nút đăng nhập (không dùng force: true để sự kiện click tự nhiên)
     const submitBtn = page.locator(
       'button[name="login"], ' +
       'button[type="submit"], ' +
@@ -994,7 +883,9 @@ async function runPlaywrightLogin(accountData) {
     ).first();
 
     if (await submitBtn.isVisible({ timeout: 1500 }).catch(() => false)) {
-      await submitBtn.click({ force: true }).catch(() => { });
+      await submitBtn.click({ timeout: 5000 }).catch(() => {
+        submitBtn.click({ force: true }).catch(() => { });
+      });
     } else {
       if (!page.url().includes('two_step_verification') && !page.url().includes('checkpoint')) {
         await page.keyboard.press('Enter').catch(() => { });
@@ -1003,14 +894,15 @@ async function runPlaywrightLogin(accountData) {
 
     await page.waitForTimeout(5000);
 
-    // Giải captcha nếu xuất hiện sau khi submit
-    let captchaSolved = await checkAndSolveFunCaptcha(page);
-    if (!captchaSolved) {
-      captchaSolved = await checkAndSolveImageCaptcha(page);
-    }
-    if (captchaSolved) {
-      console.log('[Playwright] Captcha đã được giải thành công. Đợi tải trang...');
-      await page.waitForTimeout(5000);
+    // Nếu Facebook bật trang xác minh con người / reCAPTCHA, dừng thao tác tự động ngay để người dùng tự xử lý trên cửa sổ mở sẵn
+    const postSubmitGate = await detectHumanVerificationGate(page);
+    if (postSubmitGate.isBlockedByCaptcha) {
+      await page.bringToFront().catch(() => { });
+      return {
+        success: false,
+        needsManualVerification: true,
+        error: 'Facebook đang yêu cầu xác minh CAPTCHA / bảo mật ("Tôi không phải là người máy"). Vui lòng tự xác minh trên cửa sổ Chrome đang mở.'
+      };
     }
 
     // Kiểm tra sai mật khẩu (chỉ tìm trong các khối thông báo lỗi cụ thể để tránh false positive từ bài đăng feed)
@@ -1056,6 +948,16 @@ async function runPlaywrightLogin(accountData) {
       pageText.includes('Nhập mã');
 
     if (isTwoFactor) {
+      const twoFactorGate = await detectHumanVerificationGate(page);
+      if (twoFactorGate.isBlockedByCaptcha) {
+        await page.bringToFront().catch(() => { });
+        return {
+          success: false,
+          needsManualVerification: true,
+          error: 'Trang xác thực 2FA đang bị chặn bởi reCAPTCHA / kiểm tra bảo mật. Vui lòng tự xác minh trên cửa sổ Chrome đang mở.'
+        };
+      }
+
       if (!twoFactorCode) {
         throw new Error('Tài khoản yêu cầu mã 2FA nhưng không có Secret Key');
       }
@@ -1064,15 +966,7 @@ async function runPlaywrightLogin(accountData) {
       const token = await generateTOTP(twoFactorCode);
       console.log(`[Playwright] Mã 2FA TOTP đã tạo: ${token}`);
 
-      // Kiểm tra xem trang 2FA có bị dính FunCaptcha hay không
-      let captchaOn2FA = await checkAndSolveFunCaptcha(page);
-      if (!captchaOn2FA) captchaOn2FA = await checkAndSolveImageCaptcha(page);
-      if (captchaOn2FA) {
-        console.log('[Playwright] Đã xử lý xong captcha trên trang 2FA. Chờ tải tiếp...');
-        await page.waitForTimeout(3000);
-      }
-
-      // Kiểm tra xem đã có cookie c_user chưa (đăng nhập thành công mà không cần mã OTP)
+      // Kiểm tra xem đã có cookie c_user chưa
       let alreadyLoggedIn = false;
       try {
         const curCookies = await browser.cookies('https://www.facebook.com');
@@ -1080,7 +974,7 @@ async function runPlaywrightLogin(accountData) {
       } catch (e) { }
 
       if (alreadyLoggedIn) {
-        console.log('[Playwright] ✅ Tài khoản đã đăng nhập thành công ngay sau bước giải Captcha (không cần nhập mã 2FA)!');
+        console.log('[Playwright] ✅ Tài khoản đã đăng nhập thành công (phát hiện cookie c_user)!');
       } else {
         // Tạo mã TOTP mới nhất để tránh mã cũ bị quá hạn 30s trong thời gian giải captcha
         const freshToken = await generateTOTP(twoFactorCode);
@@ -1282,7 +1176,8 @@ async function runPlaywrightLogin(accountData) {
 
     await dismissFacebookPopups(page);
 
-    // Đồng bộ lại cookie vào DB (chỉ lưu khi thực sự đã đăng nhập có c_user)
+    // Xác minh chắc chắn đã vào được Facebook thật sự trước khi báo thành công
+    const verifiedLoggedIn = await waitAndCheckFacebookLoggedIn(browser, page, 5000);
     let cookieStr = '';
     try {
       const cookies = await browser.cookies('https://www.facebook.com');
@@ -1291,9 +1186,20 @@ async function runPlaywrightLogin(accountData) {
       }
     } catch (e) { }
 
+    if (!verifiedLoggedIn || !cookieStr) {
+      const endGate = await detectHumanVerificationGate(page);
+      return {
+        success: false,
+        needsManualVerification: true,
+        error: endGate.isBlockedByCaptcha
+          ? 'Facebook yêu cầu xác minh CAPTCHA ("Tôi không phải là người máy"). Vui lòng tự xác minh trên cửa sổ Chrome đang mở.'
+          : `Đăng nhập chưa hoàn tất (URL: ${page.url()}). Vui lòng hoàn tất xác minh trên cửa sổ Chrome đang mở.`
+      };
+    }
+
     await syncCookiesToApi(browser, id, authToken, workspaceId);
 
-    return { success: true, message: 'Login completed', ...(cookieStr ? { cookie: cookieStr } : {}) };
+    return { success: true, message: 'Login completed', cookie: cookieStr };
 
   } catch (error) {
     console.error('[Playwright Runner Error]', error);
@@ -1373,6 +1279,9 @@ module.exports = {
   dismissFacebookPopups,
   checkFacebookLoggedIn,
   waitAndCheckFacebookLoggedIn,
+  buildPlaywrightLaunchOptions,
+  humanTypeIntoInput,
+  detectHumanVerificationGate,
   checkAndSolveFunCaptcha,
   checkAndSolveImageCaptcha,
   syncCookiesToApi

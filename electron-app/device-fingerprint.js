@@ -387,10 +387,27 @@ function hashString(str) {
   return Math.abs(hash);
 }
 
+function getHostPresetPool() {
+  if (process.platform === 'win32') {
+    const winPresets = DEVICE_PRESETS.filter((p) => p.platform === 'Win32');
+    if (winPresets.length > 0) return winPresets;
+  }
+  if (process.platform === 'darwin') {
+    const macPresets = DEVICE_PRESETS.filter((p) => p.platform === 'MacIntel');
+    if (macPresets.length > 0) return macPresets;
+  }
+  return DEVICE_PRESETS;
+}
+
+function expectedHostPlatform() {
+  if (process.platform === 'win32') return 'Win32';
+  if (process.platform === 'darwin') return 'MacIntel';
+  return null;
+}
+
 /**
  * Get or create a persistent device profile for an account/safeProfileId.
- * If fingerprint.json already exists in the profile folder, it is loaded.
- * Otherwise, a cohesive preset is chosen deterministically and saved.
+ * Always aligns OS platform with host Chrome binary and avoids forcing outdated Chrome UA strings.
  */
 function getOrCreateDeviceProfile(safeProfileId, profileDir) {
   const targetDir = profileDir || path.join(os.homedir(), '.autopost', 'profiles', safeProfileId);
@@ -402,29 +419,38 @@ function getOrCreateDeviceProfile(safeProfileId, profileDir) {
     } catch (e) { }
   }
 
-  // 1. Try reading existing saved fingerprint
+  const hostPlatform = expectedHostPlatform();
+  const hostPool = getHostPresetPool();
+
+  // 1. Try reading existing saved fingerprint (re-align if OS platform mismatches host)
   if (fs.existsSync(fpFile)) {
     try {
       const data = JSON.parse(fs.readFileSync(fpFile, 'utf8'));
-      if (data && data.userAgent && data.hardwareConcurrency && data.webgl) {
-        return data;
+      const platformMatches = !hostPlatform || data?.platform === hostPlatform;
+      if (data && data.hardwareConcurrency && platformMatches) {
+        return {
+          ...data,
+          // Never force an outdated hardcoded Chrome/130 userAgent over native Chrome Sec-CH-UA
+          userAgent: undefined,
+        };
       }
     } catch (e) {
       console.warn(`[Fingerprint] Lỗi đọc ${fpFile}, tạo mới cấu hình...`, e.message);
     }
   }
 
-  // 2. Select preset deterministically by safeProfileId hash
+  // 2. Select preset matching host OS deterministically by safeProfileId hash
   const hash = hashString(safeProfileId);
-  const presetIndex = hash % DEVICE_PRESETS.length;
-  const chosenPreset = { ...DEVICE_PRESETS[presetIndex] };
+  const presetIndex = hash % hostPool.length;
+  const chosenPreset = { ...hostPool[presetIndex] };
 
-  // Add consistent locale and timezone
   chosenPreset.locale = 'vi-VN';
   chosenPreset.timezoneId = 'Asia/Ho_Chi_Minh';
   chosenPreset.languages = ['vi-VN', 'vi', 'en-US', 'en'];
   chosenPreset.createdTime = new Date().toISOString();
   chosenPreset.profileId = safeProfileId;
+  // Do not persist stale Chrome version override that conflicts with native Sec-CH-UA headers
+  delete chosenPreset.userAgent;
 
   // 3. Persist to disk
   try {
@@ -438,190 +464,30 @@ function getOrCreateDeviceProfile(safeProfileId, profileDir) {
 }
 
 /**
- * Inject anti-detect spoofing script into Playwright browser context.
- * Injects: CPU cores, RAM, GPU Vendor/Renderer (WebGL), Platform,
- * User-Agent Data (Client Hints), Screen resolution, and removes webdriver.
+ * Minimal, non-intrusive anti-detect script: ensures navigator.webdriver is hidden
+ * while preserving native Chrome Client Hints, Sec-CH-UA, WebGL, AudioContext, and window.chrome
+ * so HTTP headers and JS APIs never mismatch or expose non-native prototype tampering.
  */
-async function injectDeviceFingerprint(browserContext, deviceProfile) {
-  if (!browserContext || !deviceProfile) return;
+async function injectDeviceFingerprint(browserContext, _deviceProfile) {
+  if (!browserContext) return;
 
-  await browserContext.addInitScript((profile) => {
+  await browserContext.addInitScript(() => {
     try {
-      // 1. Remove automation / webdriver signals
-      Object.defineProperty(navigator, 'webdriver', {
-        get: () => undefined,
-        configurable: true
-      });
-
-      // 2. Hardware Concurrency (CPU Cores)
-      if (profile.hardwareConcurrency) {
-        Object.defineProperty(navigator, 'hardwareConcurrency', {
-          get: () => profile.hardwareConcurrency,
-          configurable: true,
-          enumerable: true
-        });
-      }
-
-      // 3. Device Memory (RAM in GB)
-      if (profile.deviceMemory) {
-        Object.defineProperty(navigator, 'deviceMemory', {
-          get: () => profile.deviceMemory,
-          configurable: true,
-          enumerable: true
-        });
-      }
-
-      // 4. Platform & OS CPU
-      if (profile.platform) {
-        Object.defineProperty(navigator, 'platform', {
-          get: () => profile.platform,
-          configurable: true,
-          enumerable: true
-        });
-      }
-      if (profile.oscpu) {
-        Object.defineProperty(navigator, 'oscpu', {
-          get: () => profile.oscpu,
-          configurable: true,
-          enumerable: true
-        });
-      }
-
-      // 5. Languages
-      if (profile.languages && Array.isArray(profile.languages)) {
-        Object.defineProperty(navigator, 'languages', {
-          get: () => profile.languages,
-          configurable: true,
-          enumerable: true
-        });
-      }
-
-      // 6. User-Agent Data & Client Hints
-      if (profile.clientHints && navigator.userAgentData) {
-        const brands = [
-          { brand: 'Chromium', version: '130' },
-          { brand: 'Google Chrome', version: '130' },
-          { brand: 'Not?A_Brand', version: '99' }
-        ];
-
-        const originalUAD = navigator.userAgentData;
-        const fakeUAD = {
-          brands: brands,
-          mobile: false,
-          platform: profile.clientHints.platform || 'Windows',
-          getHighEntropyValues: async (hints) => {
-            const result = {
-              brands: brands,
-              mobile: false,
-              platform: profile.clientHints.platform || 'Windows',
-            };
-            if (hints.includes('platformVersion')) result.platformVersion = profile.clientHints.platformVersion || '15.0.0';
-            if (hints.includes('architecture')) result.architecture = profile.clientHints.architecture || 'x86';
-            if (hints.includes('bitness')) result.bitness = profile.clientHints.bitness || '64';
-            if (hints.includes('model')) result.model = profile.clientHints.model || '';
-            if (hints.includes('fullVersionList')) {
-              result.fullVersionList = [
-                { brand: 'Chromium', version: '130.0.6723.70' },
-                { brand: 'Google Chrome', version: '130.0.6723.70' },
-                { brand: 'Not?A_Brand', version: '99.0.0.0' }
-              ];
-            }
-            return result;
-          },
-          toJSON: () => ({
-            brands: brands,
-            mobile: false,
-            platform: profile.clientHints.platform || 'Windows',
-          })
-        };
-
+      if (navigator.webdriver) {
         try {
-          Object.defineProperty(navigator, 'userAgentData', {
-            get: () => fakeUAD,
+          delete Object.getPrototypeOf(navigator).webdriver;
+        } catch (e) { }
+        try {
+          Object.defineProperty(navigator, 'webdriver', {
+            get: () => undefined,
             configurable: true,
-            enumerable: true
           });
         } catch (e) { }
       }
-
-      // 7. WebGL Vendor & Renderer Spoofing (GPU)
-      if (profile.webgl) {
-        const overrideWebGL = (contextProto) => {
-          if (!contextProto || !contextProto.getParameter) return;
-          const origGetParameter = contextProto.getParameter;
-
-          contextProto.getParameter = function (param) {
-            // UNMASKED_VENDOR_WEBGL (0x9245) or VENDOR (0x1F00)
-            if (param === 0x9245 || param === 0x1F00) {
-              return profile.webgl.vendor;
-            }
-            // UNMASKED_RENDERER_WEBGL (0x9246) or RENDERER (0x1F01)
-            if (param === 0x9246 || param === 0x1F01) {
-              return profile.webgl.renderer;
-            }
-            return origGetParameter.apply(this, arguments);
-          };
-        };
-
-        if (typeof WebGLRenderingContext !== 'undefined') {
-          overrideWebGL(WebGLRenderingContext.prototype);
-        }
-        if (typeof WebGL2RenderingContext !== 'undefined') {
-          overrideWebGL(WebGL2RenderingContext.prototype);
-        }
-      }
-
-      // 8. Screen Dimensions & Pixel Ratio
-      if (profile.screen) {
-        const s = profile.screen;
-        if (s.width) Object.defineProperty(window.screen, 'width', { get: () => s.width, configurable: true });
-        if (s.height) Object.defineProperty(window.screen, 'height', { get: () => s.height, configurable: true });
-        if (s.availWidth) Object.defineProperty(window.screen, 'availWidth', { get: () => s.availWidth, configurable: true });
-        if (s.availHeight) Object.defineProperty(window.screen, 'availHeight', { get: () => s.availHeight, configurable: true });
-        if (s.colorDepth) Object.defineProperty(window.screen, 'colorDepth', { get: () => s.colorDepth, configurable: true });
-        if (s.pixelDepth) Object.defineProperty(window.screen, 'pixelDepth', { get: () => s.pixelDepth, configurable: true });
-        if (s.devicePixelRatio) Object.defineProperty(window, 'devicePixelRatio', { get: () => s.devicePixelRatio, configurable: true });
-      }
-
-      // 9. Standard Chrome Object
-      if (!window.chrome) {
-        window.chrome = {};
-      }
-      if (!window.chrome.runtime) {
-        window.chrome.runtime = {
-          PlatformOs: { MAC: 'mac', WIN: 'win', ANDROID: 'android', CROS: 'cros', LINUX: 'linux', OPENBSD: 'openbsd' },
-          PlatformArch: { ARM: 'arm', X86_32: 'x86-32', X86_64: 'x86-64' },
-          PlatformNaclArch: { ARM: 'arm', X86_32: 'x86-32', X86_64: 'x86-64' },
-          connect: () => { },
-          sendMessage: () => { }
-        };
-      }
-      if (!window.chrome.app) {
-        window.chrome.app = {
-          isInstalled: false,
-          InstallState: { DISABLED: 'disabled', INSTALLED: 'installed', NOT_INSTALLED: 'not_installed' },
-          RunningState: { CANNOT_RUN: 'cannot_run', READY_TO_RUN: 'ready_to_run', RUNNING: 'running' }
-        };
-      }
-
-      // 10. Subtle AudioContext noise for unique audio fingerprint
-      if (typeof AudioBuffer !== 'undefined' && AudioBuffer.prototype.getChannelData) {
-        const origGetChannelData = AudioBuffer.prototype.getChannelData;
-        AudioBuffer.prototype.getChannelData = function () {
-          const results = origGetChannelData.apply(this, arguments);
-          // Very slight deterministic micro-variation
-          const seed = (profile.hardwareConcurrency || 8) * 0.0000001;
-          for (let i = 0; i < Math.min(results.length, 10); i++) {
-            results[i] = results[i] + seed;
-          }
-          return results;
-        };
-      }
-
     } catch (injectError) {
       console.error('[DeviceFingerprint] Injection error:', injectError);
     }
-  }, deviceProfile);
+  });
 }
 
 module.exports = {

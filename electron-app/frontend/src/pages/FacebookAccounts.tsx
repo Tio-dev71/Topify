@@ -187,6 +187,8 @@ export default function FacebookAccounts() {
           });
           fetchAccounts();
           toast.success('Đăng nhập qua Desktop App thành công!');
+        } else if (result.needsManualVerification) {
+          toast.warning(result.error || 'Vui lòng hoàn tất xác minh trên cửa sổ Chrome đang mở.');
         } else {
           toast.error(`Lỗi: ${result.error || 'Không thể đăng nhập'}`);
         }

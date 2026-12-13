@@ -14,8 +14,9 @@ const {
   dismissFacebookPopups,
   checkFacebookLoggedIn,
   waitAndCheckFacebookLoggedIn,
-  checkAndSolveFunCaptcha,
-  checkAndSolveImageCaptcha,
+  buildPlaywrightLaunchOptions,
+  humanTypeIntoInput,
+  detectHumanVerificationGate,
   syncCookiesToApi
 } = require('./playwright-runner');
 const { getOrCreateDeviceProfile, injectDeviceFingerprint } = require('./device-fingerprint');
@@ -205,7 +206,7 @@ async function ensureFacebookAuthenticated(browser, page, accountData, profileId
 
   if (isDirectPassVisible) {
     console.log(`[Automation] Phát hiện hộp thoại mật khẩu cho tài khoản đã lưu ${uid}, đang nhập mật khẩu...`);
-    await passInputDirect.fill(password);
+    await humanTypeIntoInput(page, passInputDirect, password);
   } else {
     let emailInput = page.locator('input[name="email"], #email, input[autocomplete="username"]').first();
     let hasEmail = await emailInput.isVisible({ timeout: 2500 }).catch(() => false);
@@ -253,13 +254,13 @@ async function ensureFacebookAuthenticated(browser, page, accountData, profileId
 
     if (hasEmail) {
       console.log(`[Automation] Điền tài khoản và mật khẩu cho UID ${uid}...`);
-      await emailInput.fill(uid);
-      await safeWait(page, 300);
+      await humanTypeIntoInput(page, emailInput, uid);
+      await safeWait(page, 450 + Math.random() * 350);
       const passInput = page.locator('input[type="password"], input[name="pass"], #pass').first();
-      await passInput.fill(password);
+      await humanTypeIntoInput(page, passInput, password);
     } else if (await passInputDirect.isVisible({ timeout: 1500 }).catch(() => false)) {
       console.log(`[Automation] Điền mật khẩu vào form đã nhớ UID cho ${uid}...`);
-      await passInputDirect.fill(password);
+      await humanTypeIntoInput(page, passInputDirect, password);
     } else {
       await page.goto('https://www.facebook.com/login/', { waitUntil: 'domcontentloaded', timeout: 30000 });
       await page.waitForSelector('input[name="email"], #email, input[autocomplete="username"], input[type="password"], input[name="pass"]', { timeout: 10000 }).catch(() => {});
@@ -273,12 +274,12 @@ async function ensureFacebookAuthenticated(browser, page, accountData, profileId
 
       emailInput = page.locator('input[name="email"], #email, input[autocomplete="username"]').first();
       if (await emailInput.isVisible({ timeout: 4000 }).catch(() => false)) {
-        await emailInput.fill(uid);
-        await safeWait(page, 300);
+        await humanTypeIntoInput(page, emailInput, uid);
+        await safeWait(page, 450 + Math.random() * 350);
         const passInput = page.locator('input[type="password"], input[name="pass"], #pass').first();
-        await passInput.fill(password);
+        await humanTypeIntoInput(page, passInput, password);
       } else if (await passInputDirect.isVisible({ timeout: 2000 }).catch(() => false)) {
-        await passInputDirect.fill(password);
+        await humanTypeIntoInput(page, passInputDirect, password);
       } else if (page.url().includes('checkpoint')) {
         throw new Error(`Tài khoản ${uid} đang bị Checkpoint trên Facebook.`);
       } else {
@@ -287,7 +288,7 @@ async function ensureFacebookAuthenticated(browser, page, accountData, profileId
     }
   }
 
-  await safeWait(page, 500);
+  await safeWait(page, 700 + Math.random() * 350);
 
   // Bấm nút đăng nhập
   const submitBtn = page.locator(
@@ -304,21 +305,18 @@ async function ensureFacebookAuthenticated(browser, page, accountData, profileId
   ).first();
 
   if (await submitBtn.isVisible({ timeout: 1500 }).catch(() => false)) {
-    await submitBtn.click({ force: true });
+    await submitBtn.click({ timeout: 5000 }).catch(() => {
+      submitBtn.click({ force: true }).catch(() => {});
+    });
   } else {
     await page.keyboard.press('Enter');
   }
 
-  await safeWait(page, 4000);
+  await safeWait(page, 4500);
 
-  // Giải captcha nếu xuất hiện sau khi bấm Đăng nhập
-  let captchaSolved = await checkAndSolveFunCaptcha(page);
-  if (!captchaSolved) {
-    captchaSolved = await checkAndSolveImageCaptcha(page);
-  }
-  if (captchaSolved) {
-    console.log('[Automation] Đã xử lý Captcha sau đăng nhập, chờ tải trang...');
-    await safeWait(page, 4000);
+  const postSubmitGate = await detectHumanVerificationGate(page);
+  if (postSubmitGate.isBlockedByCaptcha) {
+    throw new Error(`Tài khoản ${uid} bị Facebook yêu cầu xác minh CAPTCHA / bảo mật (${postSubmitGate.url}). Hãy mở ở mục Tài khoản Facebook để tự xác minh.`);
   }
 
   // Kiểm tra lỗi đăng nhập
@@ -360,14 +358,13 @@ async function ensureFacebookAuthenticated(browser, page, accountData, profileId
                       pageText.includes('Nhập mã');
 
   if (isTwoFactor) {
-    if (!accountData.twoFactorCode) {
-      throw new Error(`Tài khoản ${uid} yêu cầu mã 2FA nhưng chưa cấu hình 2FA Secret Key.`);
+    const twoFactorGate = await detectHumanVerificationGate(page);
+    if (twoFactorGate.isBlockedByCaptcha) {
+      throw new Error(`Tài khoản ${uid} bị Facebook yêu cầu xác minh CAPTCHA ở bước 2FA (${twoFactorGate.url}). Hãy mở ở mục Tài khoản Facebook để tự xác minh.`);
     }
 
-    let captchaOn2FA = await checkAndSolveFunCaptcha(page);
-    if (!captchaOn2FA) captchaOn2FA = await checkAndSolveImageCaptcha(page);
-    if (captchaOn2FA) {
-      await safeWait(page, 3000);
+    if (!accountData.twoFactorCode) {
+      throw new Error(`Tài khoản ${uid} yêu cầu mã 2FA nhưng chưa cấu hình 2FA Secret Key.`);
     }
 
     const curCookies = await browser.cookies('https://www.facebook.com').catch(() => []);
@@ -510,37 +507,15 @@ async function runAutomationStub(profileId, actionType, config, accountData, aut
     let currentProxyCleanup = null;
 
     const buildLaunchOptions = async (proxyString) => {
-      const options = {
-        headless: false,
-        args: [
-          '--disable-notifications',
-          '--disable-save-password-bubble',
-          '--password-store=basic',
-          '--disable-features=PasswordManager,PasswordManagerOnboarding,CredentialManagementAPI,AutofillServerCommunication',
-          '--start-maximized',
-          '--disable-blink-features=AutomationControlled',
-          '--disable-infobars',
-          '--no-sandbox',
-          '--no-default-browser-check',
-          '--no-first-run',
-          '--enforce-webrtc-ip-permission-check',
-          '--force-webrtc-ip-handling-policy=default_public_interface_only',
-          '--webrtc-ip-handling-policy=disable_non_proxied_udp',
-        ],
-        viewport: null,
-        userAgent: deviceProfile.userAgent,
-        locale: deviceProfile.locale || 'vi-VN',
-        timezoneId: deviceProfile.timezoneId || 'Asia/Ho_Chi_Minh'
-      };
-
+      let proxyOptions = null;
       if (proxyString) {
-        const { proxyOptions, cleanup } = await prepareProxyForBrowser(proxyString, safeProfileId);
-        if (proxyOptions) {
-          options.proxy = proxyOptions;
+        const { proxyOptions: resolvedProxy, cleanup } = await prepareProxyForBrowser(proxyString, safeProfileId);
+        if (resolvedProxy) {
+          proxyOptions = resolvedProxy;
           currentProxyCleanup = cleanup;
         }
       }
-      return options;
+      return buildPlaywrightLaunchOptions(deviceProfile, proxyOptions, { headless: false, viewport: null });
     };
 
     const launchBrowserInstance = async (opts) => {
@@ -1030,9 +1005,9 @@ async function scanFacebookPostsLocal({ targetUrl, limit = 5, accounts = [], aut
   try {
     const launchOpts = {
       headless: true,
+      ignoreDefaultArgs: ['--enable-automation'],
       args: [
-        '--no-sandbox',
-        '--disable-setuid-sandbox',
+        ...(process.platform === 'linux' ? ['--no-sandbox', '--disable-setuid-sandbox'] : []),
         '--disable-dev-shm-usage',
         '--disable-blink-features=AutomationControlled',
       ],
@@ -1043,10 +1018,8 @@ async function scanFacebookPostsLocal({ targetUrl, limit = 5, accounts = [], aut
       anonymousBrowser = await chromium.launch(launchOpts);
     }
 
-    const fp = generateFingerprint();
     const ctx = await anonymousBrowser.newContext({
       viewport: { width: 1280, height: 1800 },
-      userAgent: fp.userAgent,
       locale: 'vi-VN',
       timezoneId: 'Asia/Ho_Chi_Minh',
     });
@@ -1110,27 +1083,21 @@ async function scanFacebookPostsLocal({ targetUrl, limit = 5, accounts = [], aut
       const deviceProfile = getOrCreateDeviceProfile(safeProfileId, userDataDir);
       cleanStaleLockFiles(userDataDir);
 
+      let proxyOptions = null;
       let proxyCleanup = null;
-      const opts = {
-        headless: true,
-        args: [
-          '--no-sandbox',
-          '--disable-blink-features=AutomationControlled',
-          '--disable-notifications',
-        ],
-        viewport: { width: 1280, height: 1800 },
-        userAgent: deviceProfile.userAgent,
-        locale: deviceProfile.locale || 'vi-VN',
-        timezoneId: deviceProfile.timezoneId || 'Asia/Ho_Chi_Minh',
-      };
 
       if (chosenAcc.proxy) {
-        const { proxyOptions, cleanup } = await prepareProxyForBrowser(chosenAcc.proxy, safeProfileId);
-        if (proxyOptions) {
-          opts.proxy = proxyOptions;
+        const { proxyOptions: resolvedProxy, cleanup } = await prepareProxyForBrowser(chosenAcc.proxy, safeProfileId);
+        if (resolvedProxy) {
+          proxyOptions = resolvedProxy;
           proxyCleanup = cleanup;
         }
       }
+
+      const opts = buildPlaywrightLaunchOptions(deviceProfile, proxyOptions, {
+        headless: true,
+        viewport: { width: 1280, height: 1800 },
+      });
 
       try {
         try {
