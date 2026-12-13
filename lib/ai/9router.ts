@@ -1421,6 +1421,61 @@ const COMMENT_ANGLES: string[] = [
   'Người nhận xét ngắn gọn kiểu tin tức/bàn luận nhẹ: nêu 1 ý đồng tình ngắn gọn, rõ ràng (6-12 chữ), không emoji.',
 ];
 
+const COMMENT_ANGLES_EN: string[] = [
+  'Practical reader: point out one specific positive takeaway or detail from the post (7-14 words), NO emojis.',
+  'Friendly casual commenter: share a warm, natural everyday reaction (5-10 words), max 1 fitting emoji.',
+  'Thoughtful reader: comment concisely on the broader impact or value of the topic (7-14 words), do NOT start with "Great" or "So".',
+  'Quick scroller: keep it super short and natural like a real Facebook user (3-7 words), avoid cliché praise.',
+  'Curious reader: ask a light, friendly question or express genuine curiosity grounded strictly in the post (6-13 words).',
+  'Supportive community voice: leave an encouraging note from a local/community perspective (6-12 words).',
+  'Detail-oriented reader: reference a specific place, number, event, or subject mentioned in the post (7-14 words).',
+  'Down-to-earth commenter: conversational tone, avoid overused words like "amazing", "meaningful", "awesome", "wonderful".',
+  'Appreciative reader: acknowledge the effort or positive update in fresh phrasing (5-11 words).',
+  'Optimistic reader: express upbeat hope or excitement in a different sentence structure than prior comments (5-10 words).',
+  'Warm well-wisher: leave a brief congratulatory or encouraging wish matching the post context (5-12 words).',
+  'Crisp observer: state one clear, natural agreement in plain English (5-11 words), NO emojis.',
+];
+
+const GENERIC_FALLBACK_POOL_EN: string[] = [
+  'This is really good to see.',
+  'Appreciate the update, thanks for sharing!',
+  'Definitely worth paying attention to.',
+  'Hope everything goes smoothly moving forward.',
+  'Really encouraging news to read today.',
+  'Glad to see progress on this.',
+  'Solid update, looking forward to more.',
+  'Nice to see something positive like this.',
+];
+
+export function detectPostLanguage(postText: string): 'en' | 'vi' {
+  const text = String(postText || '').trim();
+  if (!text) return 'vi';
+
+  // Any Vietnamese diacritic immediately confirms Vietnamese
+  if (/[àáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễìíịỉĩòóọỏõôồốộổỗơờớợởỡùúụủũưừứựửữỳýỵỷỹđ]/i.test(text)) {
+    return 'vi';
+  }
+
+  const viNoAccentMatches = text.match(
+    /\b(khong|nhung|cung|duoc|chuc|mung|cam|on|nhieu|lam|qua|viet|nam|phu|quoc|tin|tuc|nguoi|minh|ban|cua|cho|voi|nay|ngay|thang|bai|viet|dang|xem|nha|nhe|oi|luon|that|su)\b/gi
+  );
+  const enMatches = text.match(
+    /\b(the|and|for|that|this|with|you|your|from|have|has|had|are|was|were|will|what|when|where|which|who|how|not|but|they|their|about|just|all|can|more|new|our|one|out|like|time|good|great|day|today|best|why|very|into|over|after|before|here|there|thank|thanks|congratulations|awesome|amazing|love|check|watch|video|news|live|people|world|because|should|would|could)\b/gi
+  );
+
+  const viCount = viNoAccentMatches ? viNoAccentMatches.length : 0;
+  const enCount = enMatches ? enMatches.length : 0;
+
+  if (enCount >= 2 && enCount > viCount) {
+    return 'en';
+  }
+  if (enCount >= 1 && viCount === 0) {
+    return 'en';
+  }
+
+  return 'vi';
+}
+
 const GENERIC_FALLBACK_POOL: string[] = [
   'Thông tin rất đáng quan tâm.',
   'Mong mọi thứ triển khai thuận lợi.',
@@ -1592,9 +1647,58 @@ function pickDistinctAngleIndex(excludeIndices: number[], seedOffset = 0): numbe
   return pool[randIdx];
 }
 
-function pickFallbackComment(postText: string, avoidList: string[]): string {
+function pickFallbackComment(postText: string, avoidList: string[], lang: 'en' | 'vi' = 'vi'): string {
   const lower = postText.toLowerCase();
   let topicPool: string[] = [];
+
+  if (lang === 'en') {
+    if (lower.includes('congrat') || lower.includes('birthday') || lower.includes('anniversary')) {
+      topicPool = [
+        'Huge congratulations! 🎉',
+        'Wishing you continued success ahead!',
+        'So happy to see this milestone!',
+        'Well deserved, congrats to everyone involved!',
+      ];
+    } else if (lower.includes('travel') || lower.includes('beach') || lower.includes('resort') || lower.includes('trip') || lower.includes('vacation')) {
+      topicPool = [
+        'Looks like such a relaxing spot to visit.',
+        'Adding this place to my travel list!',
+        'The scenery looks genuinely refreshing.',
+        'Makes me want to plan a getaway soon.',
+      ];
+    } else if (lower.includes('health') || lower.includes('hospital') || lower.includes('medical') || lower.includes('doctor') || lower.includes('clinic')) {
+      topicPool = [
+        'Such a helpful healthcare initiative for local families.',
+        'Glad more people can access checkups like this.',
+        'Really valuable community health support here.',
+        'Hopefully programs like this keep expanding.',
+      ];
+    } else if (lower.includes('sale') || lower.includes('discount') || lower.includes('deal') || lower.includes('offer') || lower.includes('promo')) {
+      topicPool = [
+        'That looks like a pretty solid deal.',
+        'Thanks for sharing the offer details!',
+        'Nice timing on this promotion.',
+        'Worth checking out at that price.',
+      ];
+    } else if (lower.includes('funny') || lower.includes('haha') || lower.includes('lol') || lower.includes('laugh')) {
+      topicPool = [
+        'Needed a good laugh today 😂',
+        'Okay that genuinely caught me off guard.',
+        'Too funny, made my day!',
+      ];
+    } else if (lower.includes('photo') || lower.includes('beautiful') || lower.includes('view') || lower.includes('shot')) {
+      topicPool = [
+        'Really clean shot and natural colors ✨',
+        'Love the atmosphere in this frame.',
+        'Great composition on this photo.',
+      ];
+    }
+
+    const combinedPoolEn = [...topicPool, ...GENERIC_FALLBACK_POOL_EN];
+    const nonSimilarEn = combinedPoolEn.filter((c) => !isCommentTooSimilar(c, avoidList));
+    const finalPoolEn = nonSimilarEn.length > 0 ? nonSimilarEn : combinedPoolEn;
+    return finalPoolEn[Math.floor(Math.random() * finalPoolEn.length)];
+  }
 
   if (lower.includes('chúc mừng') || lower.includes('sinh nhật') || lower.includes('kỷ niệm')) {
     topicPool = [
@@ -1689,28 +1793,47 @@ export async function generateSocialComment(params: {
           'ag/claude-sonnet-4-6',
         ].filter(Boolean)));
 
+        const lang = detectPostLanguage(postText);
+        const activeAngles = lang === 'en' ? COMMENT_ANGLES_EN : COMMENT_ANGLES;
         let bestCandidate: { comment: string; modelUsed: string; angleIdx: number } | null = null;
         const maxGenerationAttempts = 3;
 
         for (let attempt = 0; attempt < maxGenerationAttempts; attempt++) {
           const angleIdx = pickDistinctAngleIndex(attemptedAngles, profileSeed + attempt);
           attemptedAngles.push(angleIdx);
-          const angleInstruction = COMMENT_ANGLES[angleIdx];
+          const angleInstruction = activeAngles[angleIdx % activeAngles.length];
 
           const avoidSnippet = mergedAvoid.length > 0
-            ? `\nDANH SÁCH BÌNH LUẬN ĐÃ CÓ (BẮT BUỘC NÉ TRÁNH - KHÔNG ĐƯỢC LẶP LẠI Ý, CỤM TỪ MỞ ĐẦU HOẶC CẤU TRÚC CÂU):\n${mergedAvoid
-                .slice(-15)
-                .map((c, idx) => `${idx + 1}. "${c.slice(0, 120)}"`)
-                .join('\n')}\n`
+            ? (lang === 'en'
+              ? `\nEXISTING COMMENTS TO AVOID (DO NOT repeat ideas, opening words, or phrasing):\n${mergedAvoid
+                  .slice(-15)
+                  .map((c, idx) => `${idx + 1}. "${c.slice(0, 120)}"`)
+                  .join('\n')}\n`
+              : `\nDANH SÁCH BÌNH LUẬN ĐÃ CÓ (BẮT BUỘC NÉ TRÁNH - KHÔNG ĐƯỢC LẶP LẠI Ý, CỤM TỪ MỞ ĐẦU HOẶC CẤU TRÚC CÂU):\n${mergedAvoid
+                  .slice(-15)
+                  .map((c, idx) => `${idx + 1}. "${c.slice(0, 120)}"`)
+                  .join('\n')}\n`)
             : '';
 
           const prompt = customPrompt
-            ? `${customPrompt}\nGóc nhìn người viết: ${angleInstruction}${avoidSnippet}\nNội dung bài viết: "${postText.substring(0, 1000)}"`
-            : `Bạn đang đóng vai MỘT người dùng Facebook riêng biệt bình luận vào bài viết dưới đây.
+            ? `${customPrompt}\nLanguage requirement: ${lang === 'en' ? 'Write the comment strictly in natural English matching the English post.' : 'Viết bình luận bằng tiếng Việt tự nhiên đúng nội dung bài viết.'}\nAngle: ${angleInstruction}${avoidSnippet}\nPost content: "${postText.substring(0, 1000)}"`
+            : lang === 'en'
+              ? `You are an individual, natural Facebook user commenting on the English post below.
+MANDATORY PERSONA / ANGLE THIS TIME: ${angleInstruction}
+
+Strict rules:
+- Reply STRICTLY IN ENGLISH (do NOT reply in Vietnamese). Match the natural tone of an English Facebook comment (${tone}).
+- Write EXACTLY 1 concise, natural sentence (4-15 words) grounded directly in the post content.
+- NEVER fabricate details not present in the post (do not invent pets, prices, games, or unrelated stories).
+- Vary your opening words and phrasing completely from existing comments.
+- No hashtags, no all-caps, no quotation marks, no explanations. Return ONLY the single comment sentence.
+${avoidSnippet}
+Post content: "${postText.substring(0, 1000)}"`
+              : `Bạn đang đóng vai MỘT người dùng Facebook riêng biệt bình luận vào bài viết dưới đây.
 GÓC NHÌN BẮT BUỘC LẦN NÀY: ${angleInstruction}
 
 Quy tắc bắt buộc:
-- Viết ĐÚNG 1 CÂU bình luận ngắn gọn (khoảng 4-15 chữ), tự nhiên như người Việt dùng Facebook thật và BÁM SÁT ĐÚNG NỘI DUNG bài viết.
+- Viết ĐÚNG 1 CÂU bình luận bằng TIẾNG VIỆT ngắn gọn (khoảng 4-15 chữ), tự nhiên như người Việt dùng Facebook thật và BÁM SÁT ĐÚNG NỘI DUNG bài viết.
 - TUYỆT ĐỐI KHÔNG tự bịa chi tiết không có trong bài viết (không tự nhắc đến thú cưng/mèo, game, ảnh cũ, hay hỏi mua bán/xin giá nếu bài viết không bán hàng).
 - Tùy ngữ cảnh bài viết mà dùng giọng điệu phù hợp (${tone}). Mỗi người có cách mở đầu câu và từ vựng riêng, tránh lặp mô-típ quen thuộc.
 - Không dùng hashtag, không viết hoa toàn bộ, không mở ngoặc kép, không giải thích. Chỉ trả về duy nhất 1 câu bình luận.
@@ -1773,7 +1896,8 @@ Nội dung bài viết: "${postText.substring(0, 1000)}"`;
     }
   }
 
-  const fallbackComment = pickFallbackComment(postText, mergedAvoid);
+  const detectedLang = detectPostLanguage(postText);
+  const fallbackComment = pickFallbackComment(postText, mergedAvoid, detectedLang);
   recordPostComment(historyEntry, fallbackComment);
 
   return {

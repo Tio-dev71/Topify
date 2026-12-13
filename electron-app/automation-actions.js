@@ -180,19 +180,37 @@ async function generateAIComment(postContent, aiSettings = {}, options = {}) {
 
   // 2. Dự phòng: Nếu có cài đặt API key cá nhân cục bộ trong Settings
   const modelType = aiSettings.AI_MODEL || 'gemini-1.5-flash';
-  const localAngles = [
-    'Người đọc quan tâm thực tế (8-14 chữ), không dùng emoji.',
-    'Bạn đọc thân thiện dùng ngôn ngữ tự nhiên đời thường (6-11 chữ), có thể kèm 1 emoji.',
-    'Người đi làm điềm đạm, không mở đầu bằng "Chương trình" hay "Mong" (8-14 chữ).',
-    'Người lướt Facebook bình luận nhanh, rất ngắn gọn (4-8 chữ).'
-  ];
+  const hasViDiacritics = /[àáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễìíịỉĩòóọỏõôồốộổỗơờớợởỡùúụủũưừứựửữỳýỵỷỹđ]/i.test(postContent);
+  const enWords = postContent.match(/\b(the|and|for|that|this|with|you|your|from|have|are|was|were|will|what|when|how|not|our|great|today|news|thank|thanks)\b/gi);
+  const isEnglishPost = !hasViDiacritics && enWords && enWords.length >= 2;
+
+  const localAngles = isEnglishPost
+    ? [
+        'Practical reader sharing one short, specific takeaway (6-13 words), no emojis.',
+        'Friendly everyday commenter giving a warm reaction (5-10 words), max 1 emoji.',
+        'Thoughtful observer leaving a concise opinion without starting with "Great" (6-13 words).',
+        'Quick Facebook scroller writing a super short natural remark (3-7 words).'
+      ]
+    : [
+        'Người đọc quan tâm thực tế (8-14 chữ), không dùng emoji.',
+        'Bạn đọc thân thiện dùng ngôn ngữ tự nhiên đời thường (6-11 chữ), có thể kèm 1 emoji.',
+        'Người đi làm điềm đạm, không mở đầu bằng "Chương trình" hay "Mong" (8-14 chữ).',
+        'Người lướt Facebook bình luận nhanh, rất ngắn gọn (4-8 chữ).'
+      ];
   const pickedAngle = localAngles[Math.floor(Math.random() * localAngles.length)];
   const avoidText = avoidComments.length > 0
-    ? `\nTRÁNH LẶP LẠI các câu đã có sau:\n${avoidComments.slice(-10).map((c, i) => `${i + 1}. "${c}"`).join('\n')}`
+    ? `\n${isEnglishPost ? 'AVOID repeating these existing comments:' : 'TRÁNH LẶP LẠI các câu đã có sau:'}\n${avoidComments.slice(-10).map((c, i) => `${i + 1}. "${c}"`).join('\n')}`
     : '';
-  const prompt = `Bạn là một người dùng Facebook bình thường, thân thiện và lịch sự.
+  const prompt = isEnglishPost
+    ? `You are a normal, friendly Facebook user.
+Angle this time: ${pickedAngle}
+Write EXACTLY 1 short, natural English comment (under 15 words) directly relevant to the post below. MUST reply in English.
+No hashtags, no all-caps, return ONLY the comment text without quotes or explanation.${avoidText}
+
+Post content: "${postContent}"`
+    : `Bạn là một người dùng Facebook bình thường, thân thiện và lịch sự.
 Góc nhìn lần này: ${pickedAngle}
-Hãy viết 1 câu bình luận NGẮN GỌN (dưới 15 chữ), tự nhiên, đúng nội dung bài viết sau đây.
+Hãy viết 1 câu bình luận NGẮN GỌN (dưới 15 chữ), tự nhiên bằng tiếng Việt, đúng nội dung bài viết sau đây.
 Không dùng hashtag, không dùng biểu tượng cảm xúc quá nhiều, không viết hoa toàn bộ.
 Tuyệt đối chỉ trả về 1 câu bình luận, không giải thích.${avoidText}
 
