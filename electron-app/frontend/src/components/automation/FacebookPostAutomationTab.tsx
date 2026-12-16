@@ -43,6 +43,7 @@ interface ScannedPost {
   commentsCount?: number;
   sharesCount?: number;
   postedAt?: string;
+  postedAtKnown?: boolean;
 }
 
 interface FbAccount {
@@ -88,6 +89,41 @@ export interface PageSchedule {
 
 const LIKE_UNIT_PRICE = 50; // 50 VNĐ / like
 const COMMENT_UNIT_PRICE = 70; // 70 VNĐ / comment
+const MAX_POST_AGE_HOURS = 48; // Chỉ quét và tương tác bài trong vòng 48 giờ gần nhất
+
+function extractPostDedupeKeys(rawUrl: string): string[] {
+  const keys = new Set<string>();
+  const rawStr = String(rawUrl || '').trim();
+  if (!rawStr) return [];
+  try {
+    const parsed = new URL(rawStr.startsWith('http') ? rawStr : `https://www.facebook.com/${rawStr.replace(/^\/+/, '')}`);
+    const host = parsed.hostname.replace(/^(m|mbasic|web|touch)\./i, 'www.');
+    const pathClean = parsed.pathname.replace(/\/+$/, '');
+    const fbid = parsed.searchParams.get('story_fbid') || parsed.searchParams.get('fbid');
+    const idParam = parsed.searchParams.get('id');
+    if (fbid) {
+      keys.add(`https://${host}${pathClean}?fbid=${fbid}${idParam ? `&id=${idParam}` : ''}`.toLowerCase());
+      keys.add(`postid:${fbid}`.toLowerCase());
+    } else {
+      keys.add(`https://${host}${pathClean}`.toLowerCase());
+    }
+    const segMatch = pathClean.match(/\/(posts|permalink|photos|videos|reel|reels)\/([^/?#]+)/i);
+    if (segMatch && segMatch[2]) {
+      keys.add(`postid:${segMatch[2]}`.toLowerCase());
+    }
+  } catch {
+    keys.add(rawStr.split('?')[0].replace(/\/+$/, '').toLowerCase());
+  }
+  return Array.from(keys);
+}
+
+function isPostWithin48Hours(post: ScannedPost, nowMs: number = Date.now()): boolean {
+  if (post.postedAtKnown === false) return false;
+  if (!post.postedAt) return false;
+  const ts = Date.parse(String(post.postedAt));
+  if (!Number.isFinite(ts)) return false;
+  return nowMs - ts <= MAX_POST_AGE_HOURS * 3600 * 1000;
+}
 
 function formatCountdown(targetIso: string | null, now: number) {
   if (!targetIso) return '--:--';
@@ -311,6 +347,9 @@ export function FacebookPostAutomationTab() {
     posts: ScannedPost[];
     pageName?: string;
     source?: string;
+    noRecentPosts?: boolean;
+    filteredOutOldCount?: number;
+    message?: string;
     error?: string;
   }> => {
     const cleanUrl = scanUrl.trim();
@@ -323,14 +362,38 @@ export function FacebookPostAutomationTab() {
         const localRes = await window.electron!.scanFacebookPosts!({
           targetUrl: cleanUrl,
           limit: limitCount,
+          maxAgeHours: MAX_POST_AGE_HOURS,
           accounts,
         });
         if (localRes?.success && Array.isArray(localRes.posts) && localRes.posts.length > 0) {
+          const freshPosts = (localRes.posts as ScannedPost[]).filter(p => isPostWithin48Hours(p));
+          if (freshPosts.length > 0) {
+            return {
+              success: true,
+              posts: freshPosts,
+              pageName: localRes.pageName || 'Facebook',
+              source: localRes.source || 'local_playwright',
+            };
+          }
           return {
             success: true,
-            posts: localRes.posts as ScannedPost[],
+            posts: [] as ScannedPost[],
+            noRecentPosts: true,
+            filteredOutOldCount: localRes.posts.length + (localRes.filteredOutOldCount || 0),
             pageName: localRes.pageName || 'Facebook',
             source: localRes.source || 'local_playwright',
+            message: `Không có bài viết mới nào trong vòng ${MAX_POST_AGE_HOURS}h qua.`,
+          };
+        }
+        if (localRes?.success && localRes.noRecentPosts) {
+          return {
+            success: true,
+            posts: [] as ScannedPost[],
+            noRecentPosts: true,
+            filteredOutOldCount: localRes.filteredOutOldCount || 0,
+            pageName: localRes.pageName || 'Facebook',
+            source: localRes.source || 'local_playwright',
+            message: localRes.message || `Không có bài viết mới nào trong vòng ${MAX_POST_AGE_HOURS}h qua.`,
           };
         }
         return localRes ? { success: false, posts: [] as ScannedPost[], error: localRes.error } : null;
@@ -346,13 +409,37 @@ export function FacebookPostAutomationTab() {
           action: 'scan',
           targetUrl: cleanUrl,
           limit: limitCount,
+          maxAgeHours: MAX_POST_AGE_HOURS,
         });
         if (scanRes.data?.success && Array.isArray(scanRes.data.posts) && scanRes.data.posts.length > 0) {
+          const freshPosts = (scanRes.data.posts as ScannedPost[]).filter(p => isPostWithin48Hours(p));
+          if (freshPosts.length > 0) {
+            return {
+              success: true,
+              posts: freshPosts,
+              pageName: scanRes.data.pageName || 'Fanpage Facebook',
+              source: scanRes.data.source || 'server',
+            };
+          }
           return {
             success: true,
-            posts: scanRes.data.posts as ScannedPost[],
+            posts: [] as ScannedPost[],
+            noRecentPosts: true,
+            filteredOutOldCount: scanRes.data.posts.length + (scanRes.data.filteredOutOldCount || 0),
             pageName: scanRes.data.pageName || 'Fanpage Facebook',
             source: scanRes.data.source || 'server',
+            message: `Không có bài viết mới nào trong vòng ${MAX_POST_AGE_HOURS}h qua.`,
+          };
+        }
+        if (scanRes.data?.success && scanRes.data.noRecentPosts) {
+          return {
+            success: true,
+            posts: [] as ScannedPost[],
+            noRecentPosts: true,
+            filteredOutOldCount: scanRes.data.filteredOutOldCount || 0,
+            pageName: scanRes.data.pageName || 'Fanpage Facebook',
+            source: scanRes.data.source || 'server',
+            message: scanRes.data.message || `Không có bài viết mới nào trong vòng ${MAX_POST_AGE_HOURS}h qua.`,
           };
         }
         return { success: false, posts: [] as ScannedPost[], error: scanRes.data?.error };
@@ -404,43 +491,42 @@ export function FacebookPostAutomationTab() {
     setQueueMessage(`Đang chạy Fanpage: ${sched.pageName} (tránh xung đột)`);
 
     try {
-      // 1. Quét các bài viết mới nhất từ Fanpage/Group (có fallback Playwright cục bộ cho Group)
-      const scanOutcome = await scanPostsWithFallback(sched.pageUrl, 3);
-      const newestPosts: ScannedPost[] = scanOutcome.posts || [];
+      // 1. Quét các bài viết mới nhất trong vòng 48h từ Fanpage/Group (limit 5 để vượt qua bài ghim cũ)
+      const scanOutcome = await scanPostsWithFallback(sched.pageUrl, 5);
+      const newestPosts: ScannedPost[] = (scanOutcome.posts || []).filter(p => isPostWithin48Hours(p));
 
       if (newestPosts.length === 0) {
-        // Không tìm thấy bài hoặc Fanpage chưa có bài mới
+        // Không tìm thấy bài hoặc Fanpage chưa có bài mới trong vòng 48h
         const finishTime = Date.now();
         const nextRun = new Date(finishTime + sched.intervalMinutes * 60 * 1000).toISOString();
+        const statusMsg = scanOutcome.noRecentPosts
+          ? `Không có bài viết mới trong ${MAX_POST_AGE_HOURS}h qua. Hẹn chu kỳ tiếp theo sau ${sched.intervalMinutes} phút`
+          : `Không quét được bài viết mới trong ${MAX_POST_AGE_HOURS}h qua. Hẹn chu kỳ tiếp theo sau ${sched.intervalMinutes} phút`;
         await api.post('/automation/facebook-posts', {
           action: 'update_schedule_progress',
           id: sched.id,
           nextRunAt: nextRun,
           status: 'IDLE',
-          statusMessage: `Không quét được bài viết mới. Hẹn chu kỳ tiếp theo sau ${sched.intervalMinutes} phút`,
+          statusMessage: statusMsg,
         });
         fetchTasksAndStats();
         return;
       }
 
-      // 2. Kiểm tra deduplication bài viết đã tương tác (ưu tiên tìm bài mới nhất chưa từng chạy)
-      const normalizeDedupeUrl = (rawU: string) => {
-        try {
-          const parsed = new URL(String(rawU || ''));
-          const fbid = parsed.searchParams.get('story_fbid') || parsed.searchParams.get('fbid');
-          const idParam = parsed.searchParams.get('id');
-          if (fbid) return `${parsed.origin}${parsed.pathname}?fbid=${fbid}${idParam ? `&id=${idParam}` : ''}`.toLowerCase();
-          return `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, '').toLowerCase();
-        } catch {
-          return String(rawU || '').split('?')[0].replace(/\/+$/, '').toLowerCase();
+      // 2. Kiểm tra deduplication bài viết đã tương tác (theo cả URL chuẩn hóa lẫn Post ID)
+      const interactedSet = new Set<string>();
+      for (const oldUrl of sched.interactedPostUrls || []) {
+        for (const k of extractPostDedupeKeys(oldUrl)) {
+          interactedSet.add(k);
         }
-      };
-
-      const interactedSet = new Set((sched.interactedPostUrls || []).map(normalizeDedupeUrl));
-      const targetPost = newestPosts.find(p => !interactedSet.has(normalizeDedupeUrl(p.url)));
+      }
+      const targetPost = newestPosts.find(p => {
+        const keys = extractPostDedupeKeys(p.url);
+        return keys.length > 0 && !keys.some(k => interactedSet.has(k));
+      });
 
       if (!targetPost) {
-        // Fanpage chưa có bài viết mới kể từ đợt trước
+        // Các bài viết trong 48h qua đều đã được tương tác trước đó
         const finishTime = Date.now();
         const nextRun = new Date(finishTime + sched.intervalMinutes * 60 * 1000).toISOString();
         await api.post('/automation/facebook-posts', {
@@ -448,7 +534,7 @@ export function FacebookPostAutomationTab() {
           id: sched.id,
           nextRunAt: nextRun,
           status: 'IDLE',
-          statusMessage: `Bài viết mới nhất đã tương tác trước đó. Hẹn chu kỳ sau ${sched.intervalMinutes} phút.`,
+          statusMessage: `Bài viết trong ${MAX_POST_AGE_HOURS}h qua đã tương tác trước đó. Hẹn chu kỳ sau ${sched.intervalMinutes} phút.`,
         });
         fetchTasksAndStats();
         return;
@@ -495,6 +581,7 @@ export function FacebookPostAutomationTab() {
         useAiComment: sched.useAiComment,
         accountIds: selectedAccs.map(a => a.id),
         delaySeconds: 5,
+        maxAgeHours: MAX_POST_AGE_HOURS,
       });
 
       if (!startRes.data?.success) {
@@ -766,8 +853,13 @@ export function FacebookPostAutomationTab() {
         setPageTitle(res.pageName || 'Fanpage Facebook');
         setScanSource(res.source || '');
         setSelectedPostIds(new Set(res.posts.map((p: any) => p.id)));
-        toast.success(`Đã quét thành công ${res.posts.length} bài viết thực tế từ Facebook!`);
+        toast.success(`Đã quét thành công ${res.posts.length} bài viết trong ${MAX_POST_AGE_HOURS}h qua từ Facebook!`);
         fetchTrackedPages();
+      } else if (res.success && res.noRecentPosts) {
+        setScannedPosts([]);
+        setSelectedPostIds(new Set());
+        setPageTitle(res.pageName || 'Fanpage Facebook');
+        toast.info(res.message || `Không có bài viết nào trong vòng ${MAX_POST_AGE_HOURS} giờ qua trên trang này.`);
       } else {
         toast.error(res.error || 'Không tìm thấy bài viết nào hoặc Group/Fanpage yêu cầu đăng nhập.');
       }
@@ -851,6 +943,7 @@ export function FacebookPostAutomationTab() {
         useAiComment,
         accountIds: Array.from(selectedAccountIds),
         delaySeconds,
+        maxAgeHours: MAX_POST_AGE_HOURS,
       });
 
       if (!res.data?.success) {
@@ -1179,7 +1272,7 @@ export function FacebookPostAutomationTab() {
                   Danh Sách Fanpage Lên Lịch Quét & Chạy Tự Động
                 </h3>
                 <p className="text-xs text-gray-500 mt-0.5">
-                  Mỗi Page tự chạy theo chu kỳ hẹn trước (15p, 20p...). Tự động xếp hàng khi có page khác đang chạy để đảm bảo 0% xung đột.
+                  Mỗi Page tự chạy theo chu kỳ hẹn trước (15p, 20p...), chỉ quét &amp; tương tác bài viết trong vòng <strong>48h</strong> gần nhất. Tự động xếp hàng khi có page khác đang chạy để đảm bảo 0% xung đột.
                 </p>
               </div>
 

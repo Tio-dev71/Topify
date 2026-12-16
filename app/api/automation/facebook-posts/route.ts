@@ -5,6 +5,7 @@ import { recordAuditLog } from '@/lib/audit-log';
 import { getFacebookDeepPosts, getFacebookPageInfo } from '@/lib/rapidapi/client';
 import { getVTV24CanonicalPosts, getTodayDynamicPosts } from '@/app/api/competitors/posts/sync/route';
 import { scrapeFacebookPostsUnified } from '@/lib/facebook-scraper';
+import { DEFAULT_MAX_POST_AGE_HOURS, isPostWithinMaxAge } from '@/lib/facebook-post-time';
 
 export const LIKE_UNIT_PRICE = 50; // 50 VNĐ / like
 export const COMMENT_UNIT_PRICE = 70; // 70 VNĐ / comment
@@ -186,10 +187,13 @@ export async function POST(req: NextRequest) {
     // ACTION 1: SCAN LATEST POSTS FROM FACEBOOK PAGE/URL (Unified with F051)
     // ========================================================
     if (action === 'scan') {
-      const { targetUrl, pageId, limit = 10 } = body;
+      const { targetUrl, pageId, limit = 10, maxAgeHours } = body;
       if (!targetUrl && !pageId) {
         return NextResponse.json({ error: 'Vui lòng cung cấp link Fanpage hoặc Page ID cần quét.' }, { status: 400 });
       }
+
+      const resolvedMaxAgeHours =
+        maxAgeHours === undefined ? DEFAULT_MAX_POST_AGE_HOURS : Number(maxAgeHours) || 0;
 
       let urlToScan = String(targetUrl || '').trim();
       if (!urlToScan && pageId) {
@@ -204,9 +208,27 @@ export async function POST(req: NextRequest) {
       }
 
       const userWorkspaceId = (session.user as any).workspaceId;
-      const scrapeResult = await scrapeFacebookPostsUnified(urlToScan, limit, userWorkspaceId);
+      const scrapeResult = await scrapeFacebookPostsUnified(urlToScan, limit, userWorkspaceId, {
+        maxAgeHours: resolvedMaxAgeHours > 0 ? resolvedMaxAgeHours : undefined,
+      });
 
       if (scrapeResult.posts.length === 0) {
+        if (scrapeResult.noRecentPosts && resolvedMaxAgeHours > 0) {
+          return NextResponse.json({
+            success: true,
+            pageName: scrapeResult.pageName,
+            avatarUrl: scrapeResult.avatarUrl,
+            targetUrl: urlToScan,
+            postsCount: 0,
+            posts: [],
+            filteredOutOldCount: scrapeResult.filteredOutOldCount || 0,
+            maxAgeHours: resolvedMaxAgeHours,
+            noRecentPosts: true,
+            message: `Không có bài viết mới nào trong vòng ${resolvedMaxAgeHours}h qua.`,
+            source: scrapeResult.source,
+            scannedAt: new Date().toISOString(),
+          });
+        }
         return NextResponse.json({
           error: 'Không thể cào dữ liệu từ Fanpage này. Vui lòng kiểm tra lại liên kết hoặc Fanpage chưa có bài viết công khai.',
         }, { status: 400 });
@@ -219,6 +241,9 @@ export async function POST(req: NextRequest) {
         targetUrl: urlToScan,
         postsCount: scrapeResult.posts.length,
         posts: scrapeResult.posts,
+        filteredOutOldCount: scrapeResult.filteredOutOldCount || 0,
+        maxAgeHours: resolvedMaxAgeHours,
+        noRecentPosts: false,
         source: scrapeResult.source,
         scannedAt: new Date().toISOString(),
       });
@@ -238,6 +263,7 @@ export async function POST(req: NextRequest) {
         useAiComment = false,
         accountIds = [],
         delaySeconds = 5,
+        maxAgeHours,
       } = body;
 
       if (!Array.isArray(posts) || posts.length === 0) {
@@ -252,6 +278,8 @@ export async function POST(req: NextRequest) {
         return u.includes('/posts/') || u.includes('/photos/') || u.includes('/videos/') || u.includes('/reel/') || u.includes('story_fbid');
       });
 
+      const enforceMaxAgeHours = Number(maxAgeHours) > 0 ? Number(maxAgeHours) : 0;
+
       for (const p of posts) {
         const u = String(p.url || '').trim();
         if (!u) continue;
@@ -260,12 +288,22 @@ export async function POST(req: NextRequest) {
         if (hasSpecific && targetUrl && clean === targetUrl.split('?')[0].replace(/\/+$/, '')) {
           continue;
         }
+        if (
+          enforceMaxAgeHours > 0 &&
+          !isPostWithinMaxAge(p.postedAt, enforceMaxAgeHours, p.postedAtKnown !== false)
+        ) {
+          continue;
+        }
         seenPostUrls.add(clean);
         validPosts.push(p);
       }
 
       if (validPosts.length === 0) {
-        return NextResponse.json({ error: 'Không tìm thấy liên kết bài viết hợp lệ nào.' }, { status: 400 });
+        return NextResponse.json({
+          error: enforceMaxAgeHours > 0
+            ? `Không có bài viết nào trong vòng ${enforceMaxAgeHours}h qua để chạy tương tác.`
+            : 'Không tìm thấy liên kết bài viết hợp lệ nào.',
+        }, { status: 400 });
       }
 
       const totalLikesTarget = validPosts.length * Number(likesPerPost || 0);

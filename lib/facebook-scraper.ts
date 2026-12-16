@@ -3,6 +3,7 @@ import axios from 'axios';
 import * as cheerio from 'cheerio';
 import prisma from '@/lib/db';
 import { getFacebookDeepPosts, getFacebookPageInfo } from '@/lib/rapidapi/client';
+import { isPostWithinMaxAge, pickBestPostDate } from '@/lib/facebook-post-time';
 
 export interface ScrapedFacebookPost {
   id: string;
@@ -14,6 +15,7 @@ export interface ScrapedFacebookPost {
   commentsCount: number;
   sharesCount: number;
   postedAt: string; // ISO string
+  postedAtKnown?: boolean;
 }
 
 export interface FacebookScrapeResult {
@@ -22,6 +24,8 @@ export interface FacebookScrapeResult {
   pageId?: string;
   posts: ScrapedFacebookPost[];
   source: 'playwright' | 'rapidapi' | 'mobile_meta' | 'database';
+  filteredOutOldCount?: number;
+  noRecentPosts?: boolean;
 }
 
 /**
@@ -212,8 +216,14 @@ export async function fetchFacebookPageMobileMeta(targetUrl: string): Promise<{
  */
 export async function scrapeFacebookWithPlaywright(
   targetUrl: string,
-  limit: number = 10
-): Promise<{ pageName: string; avatarUrl: string | null; posts: ScrapedFacebookPost[] }> {
+  limit: number = 10,
+  maxAgeHours?: number
+): Promise<{
+  pageName: string;
+  avatarUrl: string | null;
+  posts: ScrapedFacebookPost[];
+  filteredOutOldCount: number;
+}> {
   const browser = await getOrCreateBrowser();
   const context = await browser.newContext({
     viewport: { width: 1280, height: 1800 },
@@ -234,7 +244,7 @@ export async function scrapeFacebookWithPlaywright(
     // Bail out immediately if Facebook redirected to login/checkpoint wall
     if (page.url().includes('/login') || page.url().includes('checkpoint')) {
       console.warn(`[FB_SCRAPER] Redirected to login/checkpoint for ${targetUrl}`);
-      return { pageName: 'Facebook Fanpage', avatarUrl: null, posts: [] };
+      return { pageName: 'Facebook Fanpage', avatarUrl: null, posts: [], filteredOutOldCount: 0 };
     }
 
     // Close any popup dialogs/cookie banners
@@ -260,6 +270,7 @@ export async function scrapeFacebookWithPlaywright(
 
     const collected: ScrapedFacebookPost[] = [];
     const seenKeys = new Set<string>();
+    const filteredOldKeys = new Set<string>();
 
     // Scroll 3 to 5 times to load dynamic feed
     for (let scroll = 0; scroll < 5; scroll++) {
@@ -283,11 +294,17 @@ export async function scrapeFacebookWithPlaywright(
         }
 
         arts.forEach((art, artIdx) => {
+          // Skip nested comment articles so comment timestamps/links do not leak into parent post
+          if (art.parentElement?.closest('div[role="article"]')) return;
           const artAria = (art.getAttribute('aria-label') || '').toLowerCase();
           if (artAria.includes('bình luận') || artAria.includes('comment')) return;
 
+          const ownLinks = Array.from(art.querySelectorAll('a')).filter(
+            (a) => a.closest('div[role="article"]') === art
+          );
+
           // Find permalink anchor
-          const links = Array.from(art.querySelectorAll('a'))
+          const links = ownLinks
             .map((a) => (a as HTMLAnchorElement).href)
             .filter(
               (h) =>
@@ -305,8 +322,9 @@ export async function scrapeFacebookWithPlaywright(
 
           const mainLink = links[0] || '';
 
-          // Text content
+          // Text content (exclude nested comments)
           const textNodes = Array.from(art.querySelectorAll('div[dir="auto"]'))
+            .filter((e) => e.closest('div[role="article"]') === art)
             .map((e) => e.textContent?.trim() || '')
             .filter((t) => t.length > 5);
 
@@ -318,8 +336,9 @@ export async function scrapeFacebookWithPlaywright(
           });
           const content = uniqueTexts.join('\n\n');
 
-          // Image
+          // Image (exclude nested comments)
           const imgs = Array.from(art.querySelectorAll('img'))
+            .filter((img) => img.closest('div[role="article"]') === art)
             .map((img) => (img as HTMLImageElement).src)
             .filter(
               (s) =>
@@ -335,13 +354,14 @@ export async function scrapeFacebookWithPlaywright(
           let likesCount = 0;
           let commentsCount = 0;
           let sharesCount = 0;
-          let rawDateStr = '';
+          const dateCandidates: string[] = [];
 
           // 1. Reactions (Likes)
           const reactionEls = art.querySelectorAll(
             '[aria-label*="cảm xúc"], [aria-label*="bày tỏ cảm xúc"], [aria-label*="reactions"], [aria-label*="reaction"], [aria-label*="lượt thích"], [aria-label*="người thích"]'
           );
           for (const el of Array.from(reactionEls)) {
+            if (el.closest('div[role="article"]') !== art) continue;
             const label = el.getAttribute('aria-label') || '';
             const m =
               label.match(/(\d+(?:[.,]\d+)?\s*[kKmM]?)\s*(?:người|lượt thích|thích|reactions?)/i) ||
@@ -354,7 +374,7 @@ export async function scrapeFacebookWithPlaywright(
 
           if (likesCount === 0) {
             const toolbar = art.querySelector('span[role="toolbar"]');
-            if (toolbar && toolbar.parentElement) {
+            if (toolbar && toolbar.closest('div[role="article"]') === art && toolbar.parentElement) {
               const txt = toolbar.parentElement.textContent || '';
               const m = txt.match(/(\d+(?:[.,]\d+)?\s*[kKmM]?)/);
               if (m && m[1]) likesCount = parseCount(m[1]);
@@ -364,6 +384,7 @@ export async function scrapeFacebookWithPlaywright(
           // 2. Comments & Shares
           const interactiveElements = Array.from(art.querySelectorAll('div[role="button"], span, a'));
           for (const el of interactiveElements) {
+            if (el.closest('div[role="article"]') !== art) continue;
             const t = (el.textContent || '').trim();
             const aria = (el.getAttribute('aria-label') || '').trim();
             const fullText = `${t} ${aria}`;
@@ -383,54 +404,61 @@ export async function scrapeFacebookWithPlaywright(
             }
           }
 
-          // 3. Post Date / Relative Time string
-          const dateLinks = Array.from(art.querySelectorAll('a')).filter((a) => {
+          // 3. Post Date / Timestamp candidates (only from own article scope)
+          const timeTags = Array.from(art.querySelectorAll('abbr[data-utime], [data-utime], time[datetime]')).filter(
+            (el) => el.closest('div[role="article"]') === art
+          );
+          for (const tt of timeTags) {
+            const utime = tt.getAttribute('data-utime');
+            const datetime = tt.getAttribute('datetime');
+            const tAria = tt.getAttribute('aria-label');
+            const tTitle = tt.getAttribute('title');
+            if (utime) dateCandidates.push(utime);
+            if (datetime) dateCandidates.push(datetime);
+            if (tAria) dateCandidates.push(tAria);
+            if (tTitle) dateCandidates.push(tTitle);
+          }
+
+          const dateLinks = ownLinks.filter((a) => {
             const h = (a as HTMLAnchorElement).href || '';
             return (
-              h.includes('/posts/') ||
-              h.includes('/permalink/') ||
-              h.includes('/videos/') ||
-              h.includes('/photos/') ||
-              h.includes('/reel/') ||
-              h.includes('/reels/') ||
-              h.includes('permalink.php') ||
-              h.includes('story_fbid')
+              (h.includes('/posts/') ||
+                h.includes('/permalink/') ||
+                h.includes('/videos/') ||
+                h.includes('/photos/') ||
+                h.includes('/reel/') ||
+                h.includes('/reels/') ||
+                h.includes('permalink.php') ||
+                h.includes('story_fbid')) &&
+              !h.includes('comment_id') &&
+              !h.includes('reply_comment_id')
             );
           });
 
           for (const dl of dateLinks) {
             const aria = dl.getAttribute('aria-label');
-            const txt = dl.textContent?.trim();
-            if (
-              aria &&
-              (aria.includes('phút') ||
-                aria.includes('giờ') ||
-                aria.includes('ngày') ||
-                aria.includes('Tháng') ||
-                aria.includes('min') ||
-                aria.includes('hr') ||
-                aria.includes('day'))
-            ) {
-              rawDateStr = aria;
-              break;
+            const title = dl.getAttribute('title');
+            const labelled = dl.getAttribute('aria-labelledby');
+            const txt = ((dl as HTMLElement).innerText || dl.textContent || '').trim();
+            if (aria) dateCandidates.push(aria);
+            if (labelled) {
+              for (const id of labelled.split(/\s+/)) {
+                const ref = id ? document.getElementById(id) : null;
+                if (ref && ref.textContent) dateCandidates.push(ref.textContent);
+              }
             }
-            if (
-              txt &&
-              (txt.includes('phút') ||
-                txt.includes('giờ') ||
-                txt.includes('ngày') ||
-                txt.includes('Tháng') ||
-                txt.includes('min') ||
-                txt.includes('hr') ||
-                txt.includes('day') ||
-                txt.includes('Hôm qua') ||
-                txt.includes('Vừa xong') ||
-                txt.includes('Yesterday') ||
-                txt.includes('Just now'))
-            ) {
-              rawDateStr = txt;
-              break;
-            }
+            if (title) dateCandidates.push(title);
+            if (txt) dateCandidates.push(txt);
+          }
+
+          // Header lines at top of article often contain full localized timestamp ("Thứ Ba, 15 Tháng 12, 2026 lúc 12:48")
+          const headerLines = ((art as HTMLElement).innerText || '')
+            .split('\n')
+            .map((l) => l.trim())
+            .filter((l) => l && l.length <= 70)
+            .slice(0, 8);
+          for (const hl of headerLines) {
+            dateCandidates.push(hl);
           }
 
           if (content || mainLink || mediaUrl) {
@@ -441,7 +469,7 @@ export async function scrapeFacebookWithPlaywright(
               likesCount,
               commentsCount,
               sharesCount,
-              rawDateStr,
+              dateCandidates,
               artIdx,
             });
           }
@@ -481,43 +509,12 @@ export async function scrapeFacebookWithPlaywright(
             postId = `fb_${Date.now()}_${collected.length + 1}`;
           }
 
-          // Parse actual post timestamp from Facebook DOM
-          let postDate = new Date();
-          if (item.rawDateStr) {
-            const s = item.rawDateStr.toLowerCase().trim();
-            if (s.includes('vừa xong') || s.includes('just now')) {
-              postDate = new Date();
-            } else {
-              const minMatch = s.match(/(\d+)\s*(?:phút|phut|min|mins|m\b)/);
-              const hrMatch = s.match(/(\d+)\s*(?:giờ|gio|hour|hours|hr|hrs|h\b)/);
-              const dayMatch = s.match(/(\d+)\s*(?:ngày|ngay|day|days|d\b)/);
+          const { date: parsedDate, known: postedAtKnown } = pickBestPostDate(item.dateCandidates || []);
+          const safeDate = parsedDate || new Date();
 
-              if (minMatch) {
-                postDate = new Date(Date.now() - parseInt(minMatch[1], 10) * 60 * 1000);
-              } else if (hrMatch) {
-                postDate = new Date(Date.now() - parseInt(hrMatch[1], 10) * 3600 * 1000);
-              } else if (dayMatch) {
-                postDate = new Date(Date.now() - parseInt(dayMatch[1], 10) * 86400 * 1000);
-              } else if (s.includes('hôm qua') || s.includes('yesterday')) {
-                const timeMatch = s.match(/(\d{1,2}):(\d{2})/);
-                postDate = new Date(Date.now() - 86400 * 1000);
-                if (timeMatch) {
-                  postDate.setHours(parseInt(timeMatch[1], 10), parseInt(timeMatch[2], 10), 0, 0);
-                }
-              } else {
-                const monthMatch = s.match(/(\d{1,2})\s+(?:tháng|thg|\/)\s*(\d{1,2})(?:,?\s*(\d{4}))?/i);
-                if (monthMatch) {
-                  const day = parseInt(monthMatch[1], 10);
-                  const month = parseInt(monthMatch[2], 10) - 1;
-                  const year = monthMatch[3] ? parseInt(monthMatch[3], 10) : new Date().getFullYear();
-                  postDate = new Date(year, month, day);
-                  const timeMatch = s.match(/lúc\s*(\d{1,2}):(\d{2})/i) || s.match(/at\s*(\d{1,2}):(\d{2})/i);
-                  if (timeMatch) {
-                    postDate.setHours(parseInt(timeMatch[1], 10), parseInt(timeMatch[2], 10), 0, 0);
-                  }
-                }
-              }
-            }
+          if (maxAgeHours && maxAgeHours > 0 && !isPostWithinMaxAge(safeDate, maxAgeHours, postedAtKnown)) {
+            filteredOldKeys.add(postKey);
+            continue;
           }
 
           collected.push({
@@ -529,7 +526,8 @@ export async function scrapeFacebookWithPlaywright(
             likesCount: Number(item.likesCount) || 0,
             commentsCount: Number(item.commentsCount) || 0,
             sharesCount: Number(item.sharesCount) || 0,
-            postedAt: postDate.toISOString(),
+            postedAt: safeDate.toISOString(),
+            postedAtKnown,
           });
         }
       }
@@ -544,6 +542,7 @@ export async function scrapeFacebookWithPlaywright(
       pageName: cleanPageName || 'Facebook Fanpage',
       avatarUrl: avatar,
       posts: collected.slice(0, limit),
+      filteredOutOldCount: filteredOldKeys.size,
     };
   } finally {
     await context.close().catch(() => {});
@@ -557,13 +556,16 @@ export async function scrapeFacebookWithPlaywright(
 export async function scrapeFacebookPostsUnified(
   inputUrl: string,
   limit: number = 10,
-  userWorkspaceId?: string | null
+  userWorkspaceId?: string | null,
+  options?: { maxAgeHours?: number }
 ): Promise<FacebookScrapeResult> {
-  const { normalizedUrl, slug, isGroup } = normalizeFacebookUrl(inputUrl);
+  const maxAgeHours = options?.maxAgeHours && options.maxAgeHours > 0 ? options.maxAgeHours : undefined;
+  const { normalizedUrl, slug } = normalizeFacebookUrl(inputUrl);
   let resolvedPageName = slug.replace(/[-_.]/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
   let resolvedAvatar: string | null = null;
   let finalPosts: ScrapedFacebookPost[] = [];
   let source: FacebookScrapeResult['source'] = 'playwright';
+  let liveFilteredOutOld = 0;
 
   // 1. Fetch Mobile Meta info first (super fast and lightweight)
   try {
@@ -574,14 +576,15 @@ export async function scrapeFacebookPostsUnified(
 
   // 2. Try Playwright Live Scraper
   try {
-    const pwResult = await scrapeFacebookWithPlaywright(normalizedUrl, limit);
+    const pwResult = await scrapeFacebookWithPlaywright(normalizedUrl, limit, maxAgeHours);
+    if (pwResult.pageName && pwResult.pageName !== 'Facebook Fanpage') {
+      resolvedPageName = pwResult.pageName;
+    }
+    if (pwResult.avatarUrl) {
+      resolvedAvatar = pwResult.avatarUrl;
+    }
+    liveFilteredOutOld += pwResult.filteredOutOldCount || 0;
     if (pwResult.posts && pwResult.posts.length > 0) {
-      if (pwResult.pageName && pwResult.pageName !== 'Facebook Fanpage') {
-        resolvedPageName = pwResult.pageName;
-      }
-      if (pwResult.avatarUrl) {
-        resolvedAvatar = pwResult.avatarUrl;
-      }
       finalPosts = pwResult.posts;
       source = 'playwright';
     }
@@ -589,23 +592,28 @@ export async function scrapeFacebookPostsUnified(
     console.warn('[FB_SCRAPER] Playwright scrape warning:', pwErr instanceof Error ? pwErr.message : pwErr);
   }
 
-  // 3. If Playwright returned nothing, try RapidAPI
-  if (finalPosts.length === 0) {
+  // 3. If Playwright returned nothing (and wasn't simply filtered to 0 by 48h window), try RapidAPI
+  if (finalPosts.length === 0 && liveFilteredOutOld === 0) {
     try {
       const rapidRes = await getFacebookDeepPosts(normalizedUrl, { maxPages: 2, minPosts: limit });
       if (rapidRes?.posts && rapidRes.posts.length > 0) {
         source = 'rapidapi';
-        finalPosts = rapidRes.posts.map((p: any, idx: number) => {
+        const mappedRapid: ScrapedFacebookPost[] = rapidRes.posts.map((p: any, idx: number) => {
           const pId = String(p.id || p.post_id || p.external_id || `fb_post_${Date.now()}_${idx}`);
           const rawUrl = p.url || p.post_url || p.link || `${normalizedUrl}posts/${pId}`;
           const cleanUrl = cleanFacebookPostUrl(rawUrl, normalizedUrl);
-          const rawDate = p.created_time || p.timestamp || p.time;
-          let postedAt = new Date();
-          if (rawDate) {
-            postedAt = typeof rawDate === 'number' || /^\d+$/.test(String(rawDate))
-              ? new Date(parseInt(String(rawDate), 10) * 1000)
-              : new Date(rawDate);
+          const rawDate = p.created_time || p.timestamp || p.time || p.publish_time || p.created_at;
+          let postedAtDate: Date | null = null;
+          if (rawDate !== undefined && rawDate !== null && rawDate !== '') {
+            const candidate =
+              typeof rawDate === 'number' || /^\d+$/.test(String(rawDate))
+                ? new Date(parseInt(String(rawDate), 10) * (String(rawDate).length >= 13 ? 1 : 1000))
+                : new Date(rawDate);
+            if (!Number.isNaN(candidate.getTime())) {
+              postedAtDate = candidate;
+            }
           }
+          const known = Boolean(postedAtDate);
           return {
             id: pId,
             externalId: pId,
@@ -615,17 +623,29 @@ export async function scrapeFacebookPostsUnified(
             likesCount: Number(p.likes_count || p.reactions_count || 12),
             commentsCount: Number(p.comments_count || 3),
             sharesCount: Number(p.shares_count || 1),
-            postedAt: postedAt.toISOString(),
+            postedAt: (postedAtDate || new Date()).toISOString(),
+            postedAtKnown: known,
           };
         });
+
+        if (maxAgeHours) {
+          const recentRapid = mappedRapid.filter((p) =>
+            isPostWithinMaxAge(p.postedAt, maxAgeHours, p.postedAtKnown)
+          );
+          liveFilteredOutOld += Math.max(0, mappedRapid.length - recentRapid.length);
+          finalPosts = recentRapid.slice(0, limit);
+        } else {
+          finalPosts = mappedRapid.slice(0, limit);
+        }
       }
     } catch (rapidErr) {
       console.warn('[FB_SCRAPER] RapidAPI scrape warning:', rapidErr instanceof Error ? rapidErr.message : rapidErr);
     }
   }
 
-  // 4. Fallback to existing posts in DB if any
-  if (finalPosts.length === 0) {
+  // 4. Fallback to existing posts in DB if live sources failed (never leak posts older than maxAgeHours)
+  if (finalPosts.length === 0 && liveFilteredOutOld === 0) {
+    const cutoffDate = maxAgeHours ? new Date(Date.now() - maxAgeHours * 3600 * 1000) : undefined;
     const existingPage = await prisma.competitorPage.findFirst({
       where: {
         OR: [
@@ -635,6 +655,7 @@ export async function scrapeFacebookPostsUnified(
       },
       include: {
         posts: {
+          ...(cutoffDate ? { where: { postedAt: { gte: cutoffDate } } } : {}),
           orderBy: { postedAt: 'desc' },
           take: limit,
         },
@@ -657,6 +678,7 @@ export async function scrapeFacebookPostsUnified(
         commentsCount: p.commentsCount,
         sharesCount: p.sharesCount,
         postedAt: p.postedAt ? p.postedAt.toISOString() : new Date().toISOString(),
+        postedAtKnown: Boolean(p.postedAt),
       }));
     }
   }
@@ -696,7 +718,7 @@ export async function scrapeFacebookPostsUnified(
       // Upsert Posts
       for (const p of finalPosts) {
         if (!p.externalId) continue;
-        const safePostedAt = new Date(p.postedAt);
+        const safePostedAt = p.postedAtKnown === false ? null : new Date(p.postedAt);
 
         const existingPost = await prisma.competitorPost.findFirst({
           where: {
@@ -744,6 +766,8 @@ export async function scrapeFacebookPostsUnified(
     avatarUrl: resolvedAvatar,
     posts: finalPosts,
     source,
+    filteredOutOldCount: liveFilteredOutOld,
+    noRecentPosts: finalPosts.length === 0 && liveFilteredOutOld > 0,
   };
 }
 
