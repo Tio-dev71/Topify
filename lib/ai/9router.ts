@@ -104,7 +104,22 @@ export function cleanJsonOutput(text: string): string {
   return cleaned.trim();
 }
 
-const DEFAULT_MODEL = process.env.NINE_ROUTER_MODEL?.trim() || 'ag/gemini-3-flash';
+const DEFAULT_MODEL = process.env.NINE_ROUTER_MODEL?.trim() || 'mainTop';
+
+function isInvalidModelSystemReply(text: string): boolean {
+  const lower = (text || '').toLowerCase();
+  return (
+    lower.includes('is no longer available') ||
+    lower.includes('please switch to') ||
+    lower.includes('no longer supported') ||
+    lower.includes('quota exceeded') ||
+    lower.includes('rate limit') ||
+    lower.includes('credits required') ||
+    lower.includes('authentication_required') ||
+    lower.includes('invalid_token') ||
+    lower.includes('missing google projectid')
+  );
+}
 
 // =========================================================================
 // =========================================================================
@@ -1788,15 +1803,18 @@ export async function generateSocialComment(params: {
       const client = getNineRouterClient();
       if (client) {
         const candidateModels = Array.from(new Set([
-          process.env.NINE_ROUTER_MODEL?.trim() || 'ag/gemini-3-flash',
-          'ag/gemini-3-flash',
-          'ag/claude-sonnet-4-6',
+          process.env.NINE_ROUTER_MODEL?.trim() || 'mainTop',
+          'mainTop',
+          'oc/deepseek-v4.1-flash-free',
+          'ag/gemini-4-hydrogen-low',
+          'oc/mimo-v2.6-flash-free',
+          'oc/big-pickle',
         ].filter(Boolean)));
 
         const lang = detectPostLanguage(postText);
         const activeAngles = lang === 'en' ? COMMENT_ANGLES_EN : COMMENT_ANGLES;
         let bestCandidate: { comment: string; modelUsed: string; angleIdx: number } | null = null;
-        const maxGenerationAttempts = 3;
+        const maxGenerationAttempts = Math.max(4, candidateModels.length);
 
         for (let attempt = 0; attempt < maxGenerationAttempts; attempt++) {
           const angleIdx = pickDistinctAngleIndex(attemptedAngles, profileSeed + attempt);
@@ -1860,7 +1878,7 @@ Nội dung bài viết: "${postText.substring(0, 1000)}"`;
               .replace(/^\*\*|\*\*$/g, '')
               .trim();
 
-            if (cleaned && cleaned.length > 1 && cleaned.length < 160) {
+            if (cleaned && cleaned.length > 1 && cleaned.length < 160 && !isInvalidModelSystemReply(cleaned)) {
               if (!isCommentTooSimilar(cleaned, mergedAvoid)) {
                 recordPostComment(historyEntry, cleaned, angleIdx);
                 return {
