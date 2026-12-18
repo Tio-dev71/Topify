@@ -1,8 +1,9 @@
 import axios from 'axios';
 import https from 'https';
 import dns from 'dns';
+import { facebookKeyPool, FacebookApiError } from './facebook-keys';
 
-const RAPIDAPI_KEY = process.env.RAPIDAPI_KEY || '1c1b890f51mshfef6bf40abdd8abp127863jsn409835c737f5';
+const RAPIDAPI_KEY = process.env.RAPIDAPI_KEY || '';
 
 const dnsCache: Record<string, string> = {};
 
@@ -46,85 +47,39 @@ export const rapidApiClient = axios.create({
   httpsAgent,
 });
 
-// 1. Spy Đối Thủ (Facebook)
-export const getFacebookPageInfo = async (pageUrlOrId: string) => {
-  try {
-    const response = await rapidApiClient.get('https://facebook-scraper3.p.rapidapi.com/page/details', {
-      headers: { 'X-RapidAPI-Host': 'facebook-scraper3.p.rapidapi.com' },
-      params: { url: pageUrlOrId },
-    });
-    return response.data;
-  } catch (error) {
-    console.error('Error fetching Facebook page info:', axios.isAxiosError(error) ? error.response?.status : 'request failed');
-    throw error;
-  }
-};
+// A dedicated Facebook pool takes precedence over the legacy single key.
+const facebook = facebookKeyPool(
+  process.env.FACEBOOK_RAPIDAPI_KEYS?.trim() || RAPIDAPI_KEY,
+  process.env.FACEBOOK_RAPIDAPI_STATE_DIR
+);
 
-export const getFacebookGroupDetails = async (groupUrl: string) => {
-  try {
-    const response = await rapidApiClient.get('https://facebook-scraper3.p.rapidapi.com/group/details', {
-      headers: { 'X-RapidAPI-Host': 'facebook-scraper3.p.rapidapi.com' },
-      params: { url: groupUrl },
-    });
-    return response.data;
-  } catch (error) {
-    console.error('Error fetching Facebook group details:', axios.isAxiosError(error) ? error.response?.status : 'request failed');
-    throw error;
-  }
-};
+export const getFacebookPageInfo = (url: string) =>
+  facebook(rapidApiClient, '/page/details', { url });
+
+export const getFacebookGroupDetails = (url: string) =>
+  facebook(rapidApiClient, '/group/details', { url });
 
 export const getFacebookPagePosts = async (pageUrlOrId: string, cursor?: string) => {
-  try {
-    let page_id = pageUrlOrId;
-    if (pageUrlOrId.includes('facebook.com') || pageUrlOrId.includes('fb.com') || pageUrlOrId.includes('fb.watch') || pageUrlOrId.startsWith('http')) {
-      const info = await getFacebookPageInfo(pageUrlOrId);
-      page_id = info?.results?.page_id || info?.results?.id || page_id;
-    }
-
-    const params: Record<string, string> = { page_id };
-    if (cursor) {
-      params.cursor = cursor;
-    }
-
-    const response = await rapidApiClient.get('https://facebook-scraper3.p.rapidapi.com/page/posts', {
-      headers: { 'X-RapidAPI-Host': 'facebook-scraper3.p.rapidapi.com' },
-      params,
-    });
-    return response.data;
-  } catch (error) {
-    console.error('Error fetching Facebook page posts:', axios.isAxiosError(error) ? error.response?.status : 'request failed');
-    throw error;
+  let page_id = pageUrlOrId;
+  if (/facebook\.com|fb\.com|fb\.watch|^http/i.test(pageUrlOrId)) {
+    const info = await getFacebookPageInfo(pageUrlOrId);
+    page_id = info?.results?.page_id || info?.results?.id || page_id;
   }
+  const params: Record<string, string> = { page_id };
+  if (cursor) params.cursor = cursor;
+  return facebook(rapidApiClient, '/page/posts', params);
 };
 
 export const getFacebookGroupPosts = async (groupUrlOrId: string, cursor?: string) => {
-  try {
-    let group_id = groupUrlOrId;
-    const groupMatch = groupUrlOrId.match(/groups\/([^/?#]+)/);
-    if (groupMatch) {
-      const extracted = groupMatch[1];
-      if (/^\d+$/.test(extracted)) {
-        group_id = extracted;
-      } else {
-        const details = await getFacebookGroupDetails(groupUrlOrId);
-        group_id = details?.group_details?.id || extracted;
-      }
-    }
-
-    const params: Record<string, string> = { group_id };
-    if (cursor) {
-      params.cursor = cursor;
-    }
-
-    const response = await rapidApiClient.get('https://facebook-scraper3.p.rapidapi.com/group/posts', {
-      headers: { 'X-RapidAPI-Host': 'facebook-scraper3.p.rapidapi.com' },
-      params,
-    });
-    return response.data;
-  } catch (error) {
-    console.error('Error fetching Facebook group posts:', axios.isAxiosError(error) ? error.response?.status : 'request failed');
-    throw error;
+  const slug = groupUrlOrId.match(/groups\/([^/?#]+)/)?.[1];
+  let group_id = slug || groupUrlOrId;
+  if (slug && !/^\d+$/.test(slug)) {
+    const details = await getFacebookGroupDetails(groupUrlOrId);
+    group_id = details?.group_details?.id || slug;
   }
+  const params: Record<string, string> = { group_id };
+  if (cursor) params.cursor = cursor;
+  return facebook(rapidApiClient, '/group/posts', params);
 };
 
 export interface DeepScanOptions {
@@ -203,7 +158,7 @@ export const getFacebookDeepPosts = async (targetUrlOrId: string, options: DeepS
         break;
       }
     } catch (pageErr) {
-      const status = axios.isAxiosError(pageErr) ? pageErr.response?.status : undefined;
+      const status = pageErr instanceof FacebookApiError ? pageErr.status : undefined;
       rateLimited = status === 429;
       console.warn(`[getFacebookDeepPosts] Page ${pageNum} error:`, status || 'request failed');
       break;
@@ -223,7 +178,7 @@ export const getTiktokUserInfo = async (username: string) => {
     });
     return response.data;
   } catch (error) {
-    console.error('Error fetching Tiktok user info:', error);
+    console.error('Error fetching Tiktok user info:', axios.isAxiosError(error) ? error.response?.status : 'request failed');
     throw error;
   }
 };
@@ -236,7 +191,7 @@ export const getTiktokUserPosts = async (username: string) => {
     });
     return response.data;
   } catch (error) {
-    console.error('Error fetching Tiktok posts:', error);
+    console.error('Error fetching Tiktok posts:', axios.isAxiosError(error) ? error.response?.status : 'request failed');
     throw error;
   }
 };
@@ -250,7 +205,7 @@ export const getKeywordInsights = async (keyword: string) => {
     });
     return response.data;
   } catch (error) {
-    console.error('Error fetching Keyword Insights:', error);
+    console.error('Error fetching Keyword Insights:', axios.isAxiosError(error) ? error.response?.status : 'request failed');
     throw error;
   }
 };
@@ -264,7 +219,7 @@ export const getRealTimeNews = async (query: string) => {
     });
     return response.data;
   } catch (error) {
-    console.error('Error fetching Real-Time News:', error);
+    console.error('Error fetching Real-Time News:', axios.isAxiosError(error) ? error.response?.status : 'request failed');
     throw error;
   }
 };

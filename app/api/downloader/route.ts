@@ -162,7 +162,7 @@ export async function POST(req: NextRequest) {
       const tiktokKey =
         process.env.TIKTOK_RAPIDAPI_KEY ||
         process.env.RAPIDAPI_KEY ||
-        '1c1b890f51mshfef6bf40abdd8abp127863jsn409835c737f5';
+        '';
 
       const targetUrl = await resolveTikTokUrl(trimmedUrl);
       console.log(`[TikTok Downloader] Fetching No Watermark for: ${targetUrl}`);
@@ -312,7 +312,7 @@ export async function POST(req: NextRequest) {
     }
 
     // Universal Downloader (YouTube, Facebook, Instagram, Twitter, etc.)
-    const rapidApiKey = process.env.RAPIDAPI_KEY || '1c1b890f51mshfef6bf40abdd8abp127863jsn409835c737f5';
+    const rapidApiKey = process.env.RAPIDAPI_KEY || '';
     const rapidApiHost = process.env.RAPIDAPI_HOST || 'auto-download-all-in-one-big.p.rapidapi.com';
 
     const fetchUrl = `https://${rapidApiHost}/v1/social/autolink`;

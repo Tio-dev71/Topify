@@ -3,7 +3,7 @@ const axios = require('axios');
 const https = require('https');
 const dns = require('dns');
 
-const RAPIDAPI_KEY = process.env.RAPIDAPI_KEY || '1c1b890f51mshfef6bf40abdd8abp127863jsn409835c737f5';
+const RAPIDAPI_KEY = process.env.RAPIDAPI_KEY || '';
 const dnsCache = {};
 const customLookup = (hostname, options, callback) => {
   const isAll = typeof options === 'object' && options !== null && options.all;

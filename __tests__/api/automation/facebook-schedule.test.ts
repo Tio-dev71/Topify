@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   scanSources, scheduleResult, scheduleScanLimit,
 } from '../../../electron-app/frontend/src/components/automation/facebookSchedule';
-import { getFacebookDeepPosts, rapidApiClient } from '@/lib/rapidapi/client';
+
 
 const post = (id: number, age = 10) => ({
   id: String(id), content: 'Logo Festival Hoa Đà Lạt',
@@ -65,6 +65,9 @@ describe('scheduled Facebook scans', () => {
   });
 
   it('propagates a group posts 429 without logging request headers', async () => {
+    vi.stubEnv('FACEBOOK_RAPIDAPI_KEYS', 'test-only');
+    vi.stubEnv('FACEBOOK_RAPIDAPI_STATE_DIR', '');
+    const { getFacebookDeepPosts, rapidApiClient } = await import('@/lib/rapidapi/client');
     const get = vi.spyOn(rapidApiClient, 'get').mockRejectedValue({ isAxiosError: true, response: { status: 429 }, headers: { secret: 'redact' } });
     const error = vi.spyOn(console, 'error').mockImplementation(() => {});
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
@@ -73,6 +76,7 @@ describe('scheduled Facebook scans', () => {
       expect(response.rateLimited).toBe(true);
       expect(JSON.stringify([error.mock.calls, warn.mock.calls])).not.toContain('redact');
     } finally {
+      vi.unstubAllEnvs();
       get.mockRestore();
       error.mockRestore();
       warn.mockRestore();
