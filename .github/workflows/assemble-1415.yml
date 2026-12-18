@@ -1,0 +1,29 @@
+name: Verify and assemble Topify 1.4.15
+on:
+  push:
+    branches: [codex/release-1.4.15]
+permissions:
+  actions: read
+  contents: write
+jobs:
+  assemble:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Verify original Windows build and macOS draft asset
+        run: |
+          set -euo pipefail
+          test "$(gh api repos/$GH_REPO/actions/runs/50259771436 --jq .head_sha)" = '1169e6be15813a17d848a3d91cb2379b8a677a96'
+          test "$(gh api repos/$GH_REPO/actions/jobs/155015242579 --jq .conclusion)" = success
+          gh api repos/$GH_REPO/releases/487618132 > draft.json
+          jq -e '.draft and .tag_name=="v1.4.15" and any(.assets[]; .name=="Topify-Automation-1.4.15-mac.dmg" and .digest=="sha256:cecd5cb4d850e8f3e573e675e71325a13d92eb829ef1c3244e3627b6462b19d6")' draft.json
+          gh api repos/$GH_REPO/actions/artifacts/17210321537/zip > windows.zip
+          echo "e83596636e998d08f072b27ea80959ad7a816f56b7b13ad90af54ea803b50075  windows.zip" | sha256sum -c -
+          unzip windows.zip Topify-Automation-1.4.15-win.exe
+          file Topify-Automation-1.4.15-win.exe | grep 'PE32'
+          sha256sum Topify-Automation-1.4.15-win.exe
+      - name: Attach the verified installer to the draft
+        run: gh release upload v1.4.15 Topify-Automation-1.4.15-win.exe
