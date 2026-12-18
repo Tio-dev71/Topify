@@ -26,6 +26,8 @@ export interface FacebookScrapeResult {
   source: 'playwright' | 'rapidapi' | 'mobile_meta' | 'database';
   filteredOutOldCount?: number;
   noRecentPosts?: boolean;
+  rateLimited?: boolean;
+  unknownTimeCount?: number;
 }
 
 /**
@@ -223,6 +225,7 @@ export async function scrapeFacebookWithPlaywright(
   avatarUrl: string | null;
   posts: ScrapedFacebookPost[];
   filteredOutOldCount: number;
+  unknownTimeCount?: number;
 }> {
   const browser = await getOrCreateBrowser();
   const context = await browser.newContext({
@@ -270,6 +273,7 @@ export async function scrapeFacebookWithPlaywright(
 
     const collected: ScrapedFacebookPost[] = [];
     const seenKeys = new Set<string>();
+    const unknownKeys = new Set<string>();
     const filteredOldKeys = new Set<string>();
 
     // Scroll 3 to 5 times to load dynamic feed
@@ -451,15 +455,12 @@ export async function scrapeFacebookWithPlaywright(
             if (txt) dateCandidates.push(txt);
           }
 
-          // Header lines at top of article often contain full localized timestamp ("Thứ Ba, 15 Tháng 12, 2026 lúc 12:48")
-          const headerLines = ((art as HTMLElement).innerText || '')
-            .split('\n')
-            .map((l) => l.trim())
-            .filter((l) => l && l.length <= 70)
-            .slice(0, 8);
-          for (const hl of headerLines) {
-            dateCandidates.push(hl);
-          }
+          // Never let dates in the body or a nested comment override the post's time.
+          const headerDates = Array.from(art.querySelectorAll('h2, h3, h4, [role="heading"]'))
+            .filter(el => el.closest('[role="article"]') === art)
+            .map(el => (el.parentElement?.innerText || '').trim())
+            .filter(text => text.length <= 160)
+            .flatMap(text => text.split(/[·\n]/).map(part => part.trim()));
 
           if (content || mainLink || mediaUrl) {
             items.push({
@@ -469,7 +470,7 @@ export async function scrapeFacebookWithPlaywright(
               likesCount,
               commentsCount,
               sharesCount,
-              dateCandidates,
+              dateCandidates, headerDates,
               artIdx,
             });
           }
@@ -498,7 +499,6 @@ export async function scrapeFacebookWithPlaywright(
         const postKey = cleanLink;
 
         if (postKey && !seenKeys.has(postKey)) {
-          seenKeys.add(postKey);
 
           // Extract ID from link or fallback
           let postId = '';
@@ -506,12 +506,22 @@ export async function scrapeFacebookWithPlaywright(
           if (matchId) {
             postId = matchId[2];
           } else {
-            postId = `fb_${Date.now()}_${collected.length + 1}`;
+            const params = new URL(cleanLink, targetUrl).searchParams;
+            postId = params.get('story_fbid') || params.get('fbid') || `fb_${Date.now()}_${collected.length + 1}`;
           }
 
-          const { date: parsedDate, known: postedAtKnown } = pickBestPostDate(item.dateCandidates || []);
+          const primary = pickBestPostDate(item.dateCandidates || []);
+          const { date: parsedDate, known: postedAtKnown } = primary.known
+            ? primary : pickBestPostDate(item.headerDates || []);
           const safeDate = parsedDate || new Date();
 
+          // React can populate the timestamp after the link. Recheck unknowns on the next scroll.
+          if (maxAgeHours && maxAgeHours > 0 && !postedAtKnown) {
+            unknownKeys.add(postKey);
+            continue;
+          }
+          unknownKeys.delete(postKey);
+          seenKeys.add(postKey);
           if (maxAgeHours && maxAgeHours > 0 && !isPostWithinMaxAge(safeDate, maxAgeHours, postedAtKnown)) {
             filteredOldKeys.add(postKey);
             continue;
@@ -543,6 +553,7 @@ export async function scrapeFacebookWithPlaywright(
       avatarUrl: avatar,
       posts: collected.slice(0, limit),
       filteredOutOldCount: filteredOldKeys.size,
+      unknownTimeCount: unknownKeys.size,
     };
   } finally {
     await context.close().catch(() => {});
@@ -566,6 +577,8 @@ export async function scrapeFacebookPostsUnified(
   let finalPosts: ScrapedFacebookPost[] = [];
   let source: FacebookScrapeResult['source'] = 'playwright';
   let liveFilteredOutOld = 0;
+  let unknownTimeCount = 0;
+  let rateLimited = false;
 
   // 1. Fetch Mobile Meta info first (super fast and lightweight)
   try {
@@ -584,6 +597,7 @@ export async function scrapeFacebookPostsUnified(
       resolvedAvatar = pwResult.avatarUrl;
     }
     liveFilteredOutOld += pwResult.filteredOutOldCount || 0;
+    unknownTimeCount = pwResult.unknownTimeCount || 0;
     if (pwResult.posts && pwResult.posts.length > 0) {
       finalPosts = pwResult.posts;
       source = 'playwright';
@@ -596,6 +610,7 @@ export async function scrapeFacebookPostsUnified(
   if (finalPosts.length === 0 && liveFilteredOutOld === 0) {
     try {
       const rapidRes = await getFacebookDeepPosts(normalizedUrl, { maxPages: 2, minPosts: limit });
+      rateLimited = Boolean(rapidRes?.rateLimited);
       if (rapidRes?.posts && rapidRes.posts.length > 0) {
         source = 'rapidapi';
         const mappedRapid: ScrapedFacebookPost[] = rapidRes.posts.map((p: any, idx: number) => {
@@ -632,7 +647,9 @@ export async function scrapeFacebookPostsUnified(
           const recentRapid = mappedRapid.filter((p) =>
             isPostWithinMaxAge(p.postedAt, maxAgeHours, p.postedAtKnown)
           );
-          liveFilteredOutOld += Math.max(0, mappedRapid.length - recentRapid.length);
+          const unknown = mappedRapid.filter(p => !p.postedAtKnown).length;
+          unknownTimeCount += unknown;
+          liveFilteredOutOld += mappedRapid.length - recentRapid.length - unknown;
           finalPosts = recentRapid.slice(0, limit);
         } else {
           finalPosts = mappedRapid.slice(0, limit);
@@ -647,7 +664,10 @@ export async function scrapeFacebookPostsUnified(
   if (finalPosts.length === 0 && liveFilteredOutOld === 0) {
     const cutoffDate = maxAgeHours ? new Date(Date.now() - maxAgeHours * 3600 * 1000) : undefined;
     const existingPage = await prisma.competitorPage.findFirst({
-      where: {
+      where: maxAgeHours ? {
+        workspaceId: userWorkspaceId || null,
+        url: { in: [normalizedUrl, normalizedUrl.replace(/\/$/, ''), inputUrl] },
+      } : {
         OR: [
           { url: { contains: slug } },
           { url: { contains: normalizedUrl } },
@@ -655,7 +675,14 @@ export async function scrapeFacebookPostsUnified(
       },
       include: {
         posts: {
-          ...(cutoffDate ? { where: { postedAt: { gte: cutoffDate } } } : {}),
+          ...(cutoffDate ? { where: {
+            postedAt: { gte: cutoffDate, lte: new Date() },
+            NOT: [
+              { externalId: { startsWith: 'sync_today_' } },
+              { externalId: { startsWith: 'fb_vtv24_' } },
+              { externalId: { contains: '#post-init-' } },
+            ],
+          } } : {}),
           orderBy: { postedAt: 'desc' },
           take: limit,
         },
@@ -666,7 +693,11 @@ export async function scrapeFacebookPostsUnified(
       source = 'database';
       resolvedPageName = existingPage.name || resolvedPageName;
       resolvedAvatar = existingPage.avatar || resolvedAvatar;
-      finalPosts = existingPage.posts.map((p) => ({
+      // Competitor sync also stores synthetic placeholders. They cannot be used as interaction targets.
+      const cachedPosts = maxAgeHours
+        ? existingPage.posts.filter(p => p.externalId && !/^(?:sync_today_|fb_vtv24_|fb_\d+_|fb_post_)|#post-init-/i.test(p.externalId))
+        : existingPage.posts;
+      finalPosts = cachedPosts.map((p) => ({
         id: p.id,
         externalId: p.externalId || p.id,
         url: p.externalId && !p.externalId.startsWith('http')
@@ -684,7 +715,7 @@ export async function scrapeFacebookPostsUnified(
   }
 
   // 5. Save or Sync with Competitor Database (F051)
-  if (finalPosts.length > 0) {
+  if (finalPosts.length > 0 && source !== 'database') {
     try {
       // Find or create CompetitorPage
       let compPage = await prisma.competitorPage.findFirst({
@@ -767,7 +798,9 @@ export async function scrapeFacebookPostsUnified(
     posts: finalPosts,
     source,
     filteredOutOldCount: liveFilteredOutOld,
-    noRecentPosts: finalPosts.length === 0 && liveFilteredOutOld > 0,
+    unknownTimeCount,
+    rateLimited,
+    noRecentPosts: finalPosts.length === 0 && liveFilteredOutOld > 0 && !unknownTimeCount && !rateLimited,
   };
 }
 

@@ -780,6 +780,27 @@ function ensurePageAlive(page) {
   }
 }
 
+// Executed in the page before and after submission. A cleared editor alone is not an acknowledgement.
+function countVisibleComments(commentText) {
+  const dialogs = Array.from(document.querySelectorAll('[role="dialog"]')).filter(d => {
+    const rect = d.getBoundingClientRect();
+    return rect.width >= 350 && rect.height >= 300 && d.getAttribute('aria-hidden') !== 'true';
+  });
+  const root = dialogs.at(-1) || document.querySelector('[role="main"]') || document.body;
+  const normalize = text => (text || '').replace(/[\u200b-\u200d\ufeff]/g, '').replace(/\s+/g, ' ').trim();
+  const expected = normalize(commentText);
+  if (!expected) return 0;
+  const rows = root.querySelectorAll('[role="article"], [role="listitem"], ul li');
+  return Array.from(rows).filter(row => {
+    if (row.closest('[aria-hidden="true"]') || !row.getClientRects().length ||
+        row.querySelector('[contenteditable="true"], [role="article"], [role="alert"], [aria-busy="true"]')) return false;
+    const text = row.innerText || '';
+    if (/đang đăng|chờ (phê )?duyệt|không thể đăng|thử lại|pending approval|couldn't post|try again|posting\.\.\./i.test(text)) return false;
+    return Array.from(row.querySelectorAll('[dir="auto"]')).some(el => normalize(el.innerText) === expected)
+      || text.split('\n').some(line => normalize(line) === expected);
+  }).length;
+}
+
 async function taskFbBuffPost(page, config, profileId) {
   if (!config.targetUrl) throw new Error('Target URL is required for buff post task');
   if (config.checkStop && config.checkStop()) throw new Error('Task stopped by user');
@@ -965,6 +986,8 @@ async function taskFbBuffPost(page, config, profileId) {
   const shouldShare = config.buffActionType === 'SHARE' || config.buffActionType === 'ALL';
 
   let successCount = 0;
+  let likeAttempted = false;
+  let commentAttempted = false;
   let likeSuccess = false;
   let likeAlready = false;
   let commentSuccess = false;
@@ -1083,7 +1106,7 @@ async function taskFbBuffPost(page, config, profileId) {
             return true;
           }
           const inlineBlue = btn.style && btn.style.color && btn.style.color.includes('rgb(8, 102, 255)');
-          if (inlineBlue || btn.querySelector('[class*="active"], [style*="rgb(8, 102, 255)"], [class*="x14ctfv"]')) {
+          if (inlineBlue || btn.querySelector('[style*="rgb(8, 102, 255)"]')) {
             return true;
           }
           const activeColors = new Set(['rgb(8, 102, 255)', 'rgb(24, 119, 242)', 'rgb(32, 120, 244)', 'rgb(243, 62, 88)']);
@@ -1097,13 +1120,7 @@ async function taskFbBuffPost(page, config, profileId) {
 
         targetLikeBtn.scrollIntoView({ behavior: 'instant', block: 'center' });
         targetLikeBtn.setAttribute('data-topify-like-btn', '1');
-        const rect = targetLikeBtn.getBoundingClientRect();
-        return {
-          found: true,
-          alreadyLiked: false,
-          x: rect.x + rect.width / 2,
-          y: rect.y + rect.height / 2,
-        };
+        return { found: true, alreadyLiked: false };
       });
 
       if (!markResult.found) {
@@ -1120,19 +1137,12 @@ async function taskFbBuffPost(page, config, profileId) {
         break;
       }
 
-      // Bước 1.2: Thực hiện CLICK THẬT (Native Pointer Click bằng Playwright)
       await safeWait(page, 400);
-      try {
-        await page.locator('[data-topify-like-btn="1"]').first().click({ timeout: 4000 });
-      } catch (clickErr) {
-        try {
-          await page.locator('[data-topify-like-btn="1"]').first().click({ timeout: 3000, force: true });
-        } catch (forceErr) {
-          if (markResult.x && markResult.y) {
-            await page.mouse.click(markResult.x, markResult.y);
-          }
-        }
-      }
+      likeAttempted = true;
+      config.onInteractionAttempt?.();
+      // A timeout may occur after a click. Do not toggle again or click stale coordinates.
+      await page.locator('[data-topify-like-btn="1"]').first().click({ timeout: 4000 })
+        .catch(() => console.warn('[Buff LIKE] Không xác định được kết quả bấm Thích.'));
 
       await safeWait(page, 1500);
 
@@ -1147,7 +1157,7 @@ async function taskFbBuffPost(page, config, profileId) {
           aria.includes('unlike') || aria.includes('thay đổi cảm xúc') || aria.includes('change reaction') ||
           text.includes('đã thích') || btn.getAttribute('aria-pressed') === 'true' ||
           (btn.style && btn.style.color && btn.style.color.includes('rgb(8, 102, 255)')) ||
-          Boolean(btn.querySelector('[class*="active"], [style*="rgb(8, 102, 255)"], [class*="x14ctfv"]'))
+          Boolean(btn.querySelector('[style*="rgb(8, 102, 255)"]'))
         ) {
           return true;
         }
@@ -1156,40 +1166,14 @@ async function taskFbBuffPost(page, config, profileId) {
         return nodes.some(n => activeColors.has(window.getComputedStyle(n).color));
       });
 
-      let isNowLiked = await checkNowLiked();
-
-      if (isNowLiked) {
-        likeResult = { success: true, reason: 'CLICKED' };
-        break;
-      } else {
-        // Nếu click trực tiếp chưa đổi màu, hover mở reaction dock rồi click Thích
-        let clickedReaction = false;
-        try {
-          await page.locator('[data-topify-like-btn="1"]').first().hover();
-          await safeWait(page, 700);
-          clickedReaction = await safePageEvaluate(page, () => {
-            const rx = Array.from(document.querySelectorAll('[role="dialog"] [role="button"], [role="toolbar"] [role="button"], div[role="region"] [role="button"]'));
-            const rxBtn = rx.find(b => {
-              const a = (b.getAttribute('aria-label') || '').toLowerCase();
-              return a === 'thích' || a === 'like';
-            });
-            if (rxBtn) {
-              rxBtn.click();
-              return true;
-            }
-            return false;
-          });
-          if (clickedReaction) {
-            await safeWait(page, 1500);
-          }
-        } catch (e) { }
-
-        isNowLiked = await checkNowLiked();
-        if (isNowLiked || clickedReaction) {
-          likeResult = { success: true, reason: 'CLICKED' };
-          break;
-        }
+      // The button can rerender after a click. Never click twice to verify a toggle.
+      let verified = await checkNowLiked();
+      if (!verified) {
+        await safeWait(page, 1500);
+        verified = await checkNowLiked();
       }
+      if (verified) likeResult = { success: true, reason: 'CLICKED' };
+      break;
     }
 
     if (likeResult.success) {
@@ -1205,7 +1189,7 @@ async function taskFbBuffPost(page, config, profileId) {
         successCount++;
       }
     } else {
-      console.warn('[Buff LIKE] Không tìm thấy nút Thích của bài viết chính.');
+      console.warn(likeAttempted ? '[Buff LIKE] Chưa xác nhận được lượt thích.' : '[Buff LIKE] Không tìm thấy nút Thích của bài viết chính.');
     }
   }
 
@@ -1549,45 +1533,23 @@ async function taskFbBuffPost(page, config, profileId) {
             return false;
           });
 
+          const before = await safePageEvaluate(page, countVisibleComments, finalComment);
+          commentAttempted = true;
+          config.onInteractionAttempt?.();
           if (sendBtnMarked) {
-            try {
-              await page.locator('[data-topify-send-btn="1"]').first().click({ timeout: 3000 });
-            } catch (e) {
-              await page.keyboard.press('Enter');
-            }
+            await page.locator('[data-topify-send-btn="1"]').first().click({ timeout: 3000 })
+              .catch(() => console.warn('[Buff COMMENT] Chưa xác định được kết quả bấm Gửi.'));
           } else {
             await page.keyboard.press('Enter');
           }
 
-          await safeWait(page, 2500);
-
-          // Bước 2.4: Xác minh bình luận đã gửi
-          const verifyComment = await safePageEvaluate(page, (commentText) => {
-            const dialogs = Array.from(document.querySelectorAll('div[role="dialog"]')).filter(d => {
-              const style = window.getComputedStyle(d);
-              if (style.display === 'none' || style.visibility === 'hidden') return false;
-              if (d.getAttribute('aria-hidden') === 'true') return false;
-              const r = d.getBoundingClientRect();
-              return r.width >= 350 && r.height >= 300;
-            });
-            const root = dialogs.length > 0 ? dialogs[dialogs.length - 1] : (document.querySelector('[role="main"]') || document.body);
-            const cbox = root.querySelector('[data-topify-cbox="1"]') || root.querySelector('div[contenteditable="true"][role="textbox"]');
-            const boxText = cbox ? (cbox.innerText || '').trim() : '';
-
-            // Nếu ô nhập rỗng hoặc đã không còn chứa chữ vừa gõ -> ĐÃ GỬI THÀNH CÔNG
-            const boxCleared = boxText === '' || !boxText.includes(commentText.substring(0, 10));
-
-            // Kiểm tra xem chữ có xuất hiện trong danh sách bình luận đã đăng
-            const articles = Array.from(root.querySelectorAll('div[role="article"], div[role="listitem"], ul li'));
-            const inFeed = articles.some(art => {
-              if (art.querySelector('[contenteditable="true"]')) return false;
-              return (art.innerText || '').includes(commentText);
-            });
-
-            return { sent: boxCleared || inFeed, boxText };
-          }, finalComment);
-
-          if (verifyComment.sent) {
+          // Require an additional comment row. Never submit a second time on an ambiguous response.
+          let verified = false;
+          for (let check = 0; check < 3 && !verified; check++) {
+            await safeWait(page, check === 0 ? 2500 : 1200);
+            verified = await safePageEvaluate(page, countVisibleComments, finalComment) > before;
+          }
+          if (verified) {
             markProfileCommented(profileId, config.targetUrl);
             await logHistory(profileId, 'COMMENT', config.targetUrl, finalComment);
             console.log('[Buff COMMENT] Đã đăng bình luận thành công trên Facebook!');
@@ -1595,7 +1557,7 @@ async function taskFbBuffPost(page, config, profileId) {
             successCount++;
             await safeWait(page, 1500);
           } else {
-            console.warn(`[Buff COMMENT] Bình luận chưa được gửi đi (ô nhập vẫn còn: "${verifyComment.boxText}").`);
+            console.warn('[Buff COMMENT] Chưa thấy bình luận mới trong danh sách. Cần kiểm tra lại.');
           }
         }
       }
@@ -1711,12 +1673,14 @@ async function taskFbBuffPost(page, config, profileId) {
     }
   }
 
-  if (successCount === 0 && !likeAlready && !commentAlready && !commentSkipped) {
+  const needsReview = (likeAttempted && !likeSuccess) || (commentAttempted && !commentSuccess);
+  if (successCount === 0 && !likeAlready && !commentAlready && !commentSkipped && !needsReview) {
     throw new Error('Lỗi: Không có hành động (Thích/Bình luận/Chia sẻ) nào được thực hiện thành công.');
   }
 
   return {
     success: successCount > 0 || likeAlready || commentAlready,
+    needsReview,
     liked: likeSuccess,
     alreadyLiked: likeAlready,
     commented: commentSuccess,
@@ -1773,6 +1737,8 @@ async function taskFbAutoPostsInteract(page, config, profileId) {
     throw new Error('Không có bài viết nào được cung cấp để chạy tự động.');
   }
 
+  let alreadyInteracted = false;
+  let needsReview = false;
   let totalLikesDone = 0;
   let totalCommentsDone = 0;
 
@@ -1788,8 +1754,10 @@ async function taskFbAutoPostsInteract(page, config, profileId) {
 
     console.log(`[AutoPostsInteract] (${idx + 1}/${postList.length}) Tương tác bài viết: ${postUrl}`);
 
+    let attempted = false;
     const postConfig = {
       ...config,
+      onInteractionAttempt: () => { attempted = true; },
       targetUrl: postUrl,
       postContent: currentPost.content || '',
       buffActionType: config.buffActionType || 'BOTH',
@@ -1800,6 +1768,8 @@ async function taskFbAutoPostsInteract(page, config, profileId) {
     let postRes = null;
     try {
       postRes = await taskFbBuffPost(page, postConfig, profileId);
+      alreadyInteracted ||= Boolean(postRes?.alreadyLiked || postRes?.alreadyCommented);
+      needsReview ||= Boolean(postRes?.needsReview);
       if (postRes && postRes.liked) {
         totalLikesDone++;
       }
@@ -1810,13 +1780,15 @@ async function taskFbAutoPostsInteract(page, config, profileId) {
       // Log progress to history
       await logHistory(
         profileId,
-        'POST_INTERACTION',
+        postRes?.needsReview ? 'POST_WARNING' : 'POST_INTERACTION',
         postUrl,
         `Tương tác tự động bài [${idx + 1}/${postList.length}]: ` +
         (postRes?.liked ? 'Thích (50đ) ' : (postRes?.alreadyLiked ? 'Đã thích trước đó ' : '')) +
-        (postRes?.commented ? 'Bình luận (70đ)' : postRes?.commentSkipped ? 'Bỏ qua bình luận' : '')
+        (postRes?.commented ? 'Bình luận (70đ)' : postRes?.commentSkipped ? 'Bỏ qua bình luận' : '') +
+        (postRes?.needsReview ? ' Cần kiểm tra thao tác chưa xác nhận' : '')
       );
     } catch (postErr) {
+      if (attempted && !postRes) needsReview = true;
       console.warn(`[AutoPostsInteract] Cảnh báo tương tác bài ${postUrl}:`, postErr.message);
       await logHistory(profileId, 'POST_WARNING', postUrl, `Tương tác bài [${idx + 1}/${postList.length}] ghi nhận: ${postErr.message}`);
     }
@@ -1847,7 +1819,9 @@ async function taskFbAutoPostsInteract(page, config, profileId) {
   }
 
   return {
-    success: true,
+    success: totalLikesDone > 0 || totalCommentsDone > 0 || alreadyInteracted,
+    alreadyInteracted,
+    needsReview,
     totalLikesDone,
     totalCommentsDone,
     totalCost: (totalLikesDone * 50) + (totalCommentsDone * 70),
@@ -2388,6 +2362,7 @@ async function taskFbPostGroup(page, config, profileId) {
 }
 
 module.exports = {
+  countVisibleComments,
   taskFbFarmReels,
   taskFbAutoInteract,
   taskFbAddFriendsGroup,

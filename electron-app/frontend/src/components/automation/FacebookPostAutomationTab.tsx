@@ -33,18 +33,9 @@ import {
 import api, { getElectronAuthContext } from '../../lib/axios';
 import { toast } from 'sonner';
 
-interface ScannedPost {
-  id: string;
-  externalId?: string;
-  url: string;
-  content: string;
-  mediaUrl?: string | null;
-  likesCount?: number;
-  commentsCount?: number;
-  sharesCount?: number;
-  postedAt?: string;
-  postedAtKnown?: boolean;
-}
+import {
+  MAX_POST_AGE_HOURS, scanSources, scheduleResult, scheduleScanLimit, type ScannedPost,
+} from './facebookSchedule';
 
 interface FbAccount {
   id: string;
@@ -81,6 +72,7 @@ export interface PageSchedule {
   nextRunAt: string | null;
   lastScannedPostUrl: string | null;
   interactedPostUrls: string[];
+  pendingReviewPostUrls?: string[];
   status: 'IDLE' | 'RUNNING' | 'QUEUED' | 'PAUSED';
   statusMessage?: string;
   createdAt?: string;
@@ -89,42 +81,6 @@ export interface PageSchedule {
 
 const LIKE_UNIT_PRICE = 50; // 50 VNĐ / like
 const COMMENT_UNIT_PRICE = 70; // 70 VNĐ / comment
-const MAX_POST_AGE_HOURS = 48; // Chỉ quét và tương tác bài trong vòng 48 giờ gần nhất
-
-function extractPostDedupeKeys(rawUrl: string): string[] {
-  const keys = new Set<string>();
-  const rawStr = String(rawUrl || '').trim();
-  if (!rawStr) return [];
-  try {
-    const parsed = new URL(rawStr.startsWith('http') ? rawStr : `https://www.facebook.com/${rawStr.replace(/^\/+/, '')}`);
-    const host = parsed.hostname.replace(/^(m|mbasic|web|touch)\./i, 'www.');
-    const pathClean = parsed.pathname.replace(/\/+$/, '');
-    const fbid = parsed.searchParams.get('story_fbid') || parsed.searchParams.get('fbid');
-    const idParam = parsed.searchParams.get('id');
-    if (fbid) {
-      keys.add(`https://${host}${pathClean}?fbid=${fbid}${idParam ? `&id=${idParam}` : ''}`.toLowerCase());
-      keys.add(`postid:${fbid}`.toLowerCase());
-    } else {
-      keys.add(`https://${host}${pathClean}`.toLowerCase());
-    }
-    const segMatch = pathClean.match(/\/(posts|permalink|photos|videos|reel|reels)\/([^/?#]+)/i);
-    if (segMatch && segMatch[2]) {
-      keys.add(`postid:${segMatch[2]}`.toLowerCase());
-    }
-  } catch {
-    keys.add(rawStr.split('?')[0].replace(/\/+$/, '').toLowerCase());
-  }
-  return Array.from(keys);
-}
-
-function isPostWithin48Hours(post: ScannedPost, nowMs: number = Date.now()): boolean {
-  if (post.postedAtKnown === false) return false;
-  if (!post.postedAt) return false;
-  const ts = Date.parse(String(post.postedAt));
-  if (!Number.isFinite(ts)) return false;
-  return nowMs - ts <= MAX_POST_AGE_HOURS * 3600 * 1000;
-}
-
 function formatCountdown(targetIso: string | null, now: number) {
   if (!targetIso) return '--:--';
   const diff = new Date(targetIso).getTime() - now;
@@ -342,143 +298,18 @@ export function FacebookPostAutomationTab() {
   // ========================================================
   // UNIFIED SCAN HELPER (LOCAL ELECTRON FALLBACK FOR GROUPS / BLOCKED PAGES)
   // ========================================================
-  const scanPostsWithFallback = async (scanUrl: string, limitCount: number): Promise<{
-    success: boolean;
-    posts: ScannedPost[];
-    pageName?: string;
-    source?: string;
-    noRecentPosts?: boolean;
-    filteredOutOldCount?: number;
-    message?: string;
-    error?: string;
-  }> => {
-    const cleanUrl = scanUrl.trim();
-    const isGroupTarget = cleanUrl.includes('/groups/');
-    const canLocalScan = typeof window !== 'undefined' && typeof window.electron?.scanFacebookPosts === 'function';
-
-    const tryLocalScan = async () => {
-      if (!canLocalScan) return null;
-      try {
-        const localRes = await window.electron!.scanFacebookPosts!({
-          targetUrl: cleanUrl,
-          limit: limitCount,
-          maxAgeHours: MAX_POST_AGE_HOURS,
-          accounts,
-        });
-        if (localRes?.success && Array.isArray(localRes.posts) && localRes.posts.length > 0) {
-          const freshPosts = (localRes.posts as ScannedPost[]).filter(p => isPostWithin48Hours(p));
-          if (freshPosts.length > 0) {
-            return {
-              success: true,
-              posts: freshPosts,
-              pageName: localRes.pageName || 'Facebook',
-              source: localRes.source || 'local_playwright',
-            };
-          }
-          return {
-            success: true,
-            posts: [] as ScannedPost[],
-            noRecentPosts: true,
-            filteredOutOldCount: localRes.posts.length + (localRes.filteredOutOldCount || 0),
-            pageName: localRes.pageName || 'Facebook',
-            source: localRes.source || 'local_playwright',
-            message: `Không có bài viết mới nào trong vòng ${MAX_POST_AGE_HOURS}h qua.`,
-          };
-        }
-        if (localRes?.success && localRes.noRecentPosts) {
-          return {
-            success: true,
-            posts: [] as ScannedPost[],
-            noRecentPosts: true,
-            filteredOutOldCount: localRes.filteredOutOldCount || 0,
-            pageName: localRes.pageName || 'Facebook',
-            source: localRes.source || 'local_playwright',
-            message: localRes.message || `Không có bài viết mới nào trong vòng ${MAX_POST_AGE_HOURS}h qua.`,
-          };
-        }
-        return localRes ? { success: false, posts: [] as ScannedPost[], error: localRes.error } : null;
-      } catch (e: any) {
-        console.warn('Local Playwright scan failed:', e?.message || e);
-        return null;
-      }
-    };
-
-    const tryServerScan = async () => {
-      try {
-        const scanRes = await api.post('/automation/facebook-posts', {
-          action: 'scan',
-          targetUrl: cleanUrl,
-          limit: limitCount,
-          maxAgeHours: MAX_POST_AGE_HOURS,
-        });
-        if (scanRes.data?.success && Array.isArray(scanRes.data.posts) && scanRes.data.posts.length > 0) {
-          const freshPosts = (scanRes.data.posts as ScannedPost[]).filter(p => isPostWithin48Hours(p));
-          if (freshPosts.length > 0) {
-            return {
-              success: true,
-              posts: freshPosts,
-              pageName: scanRes.data.pageName || 'Fanpage Facebook',
-              source: scanRes.data.source || 'server',
-            };
-          }
-          return {
-            success: true,
-            posts: [] as ScannedPost[],
-            noRecentPosts: true,
-            filteredOutOldCount: scanRes.data.posts.length + (scanRes.data.filteredOutOldCount || 0),
-            pageName: scanRes.data.pageName || 'Fanpage Facebook',
-            source: scanRes.data.source || 'server',
-            message: `Không có bài viết mới nào trong vòng ${MAX_POST_AGE_HOURS}h qua.`,
-          };
-        }
-        if (scanRes.data?.success && scanRes.data.noRecentPosts) {
-          return {
-            success: true,
-            posts: [] as ScannedPost[],
-            noRecentPosts: true,
-            filteredOutOldCount: scanRes.data.filteredOutOldCount || 0,
-            pageName: scanRes.data.pageName || 'Fanpage Facebook',
-            source: scanRes.data.source || 'server',
-            message: scanRes.data.message || `Không có bài viết mới nào trong vòng ${MAX_POST_AGE_HOURS}h qua.`,
-          };
-        }
-        return { success: false, posts: [] as ScannedPost[], error: scanRes.data?.error };
-      } catch (scanErr: any) {
-        return {
-          success: false,
-          posts: [] as ScannedPost[],
-          error: scanErr?.response?.data?.error || scanErr?.message,
-        };
-      }
-    };
-
-    // Với Facebook Group trên Desktop App: ưu tiên quét cục bộ trước vì IP VPS thường bị ép đăng nhập & thiếu phiên
-    if (isGroupTarget && canLocalScan) {
-      const localFirst = await tryLocalScan();
-      if (localFirst?.success) return localFirst;
-      const serverFallback = await tryServerScan();
-      if (serverFallback.success) return serverFallback;
-      return {
-        success: false,
-        posts: [],
-        error: localFirst?.error || serverFallback.error || 'Không quét được bài viết mới từ Group này.',
-      };
-    }
-
-    // Với Fanpage: ưu tiên server (nhanh + có cache DB), lỗi hoặc rỗng thì fallback sang Playwright cục bộ
-    const serverFirst = await tryServerScan();
-    if (serverFirst.success) return serverFirst;
-    if (canLocalScan) {
-      const localFallback = await tryLocalScan();
-      if (localFallback?.success) return localFallback;
-      return {
-        success: false,
-        posts: [],
-        error: localFallback?.error || serverFirst.error || 'Không tìm thấy bài viết mới.',
-      };
-    }
-
-    return serverFirst;
+  const scanPostsWithFallback = (scanUrl: string, limit: number, skip: string[] = []) => {
+    const targetUrl = scanUrl.trim();
+    const params = { targetUrl, limit, maxAgeHours: MAX_POST_AGE_HOURS };
+    const local = window.electron?.scanFacebookPosts;
+    const server = async () => (await api.post('/automation/facebook-posts', {
+      action: 'scan', ...params,
+    }, { timeout: 60000 })).data;
+    const desktop = local && (() => local({ ...params, accounts, skipUrls: skip, ...getElectronAuthContext() }));
+    const sources = desktop
+      ? (targetUrl.includes('/groups/') ? [desktop, server] : [server, desktop])
+      : [server];
+    return scanSources(sources, skip);
   };
 
   // ========================================================
@@ -491,54 +322,21 @@ export function FacebookPostAutomationTab() {
     setQueueMessage(`Đang chạy Fanpage: ${sched.pageName} (tránh xung đột)`);
 
     try {
-      // 1. Quét các bài viết mới nhất trong vòng 48h từ Fanpage/Group (limit 5 để vượt qua bài ghim cũ)
-      const scanOutcome = await scanPostsWithFallback(sched.pageUrl, 5);
-      const newestPosts: ScannedPost[] = (scanOutcome.posts || []).filter(p => isPostWithin48Hours(p));
-
-      if (newestPosts.length === 0) {
-        // Không tìm thấy bài hoặc Fanpage chưa có bài mới trong vòng 48h
-        const finishTime = Date.now();
-        const nextRun = new Date(finishTime + sched.intervalMinutes * 60 * 1000).toISOString();
-        const statusMsg = scanOutcome.noRecentPosts
-          ? `Không có bài viết mới trong ${MAX_POST_AGE_HOURS}h qua. Hẹn chu kỳ tiếp theo sau ${sched.intervalMinutes} phút`
-          : `Không quét được bài viết mới trong ${MAX_POST_AGE_HOURS}h qua. Hẹn chu kỳ tiếp theo sau ${sched.intervalMinutes} phút`;
-        await api.post('/automation/facebook-posts', {
-          action: 'update_schedule_progress',
-          id: sched.id,
-          nextRunAt: nextRun,
-          status: 'IDLE',
-          statusMessage: statusMsg,
-        });
-        fetchTasksAndStats();
-        return;
-      }
-
-      // 2. Kiểm tra deduplication bài viết đã tương tác (theo cả URL chuẩn hóa lẫn Post ID)
-      const interactedSet = new Set<string>();
-      for (const oldUrl of sched.interactedPostUrls || []) {
-        for (const k of extractPostDedupeKeys(oldUrl)) {
-          interactedSet.add(k);
-        }
-      }
-      const targetPost = newestPosts.find(p => {
-        const keys = extractPostDedupeKeys(p.url);
-        return keys.length > 0 && !keys.some(k => interactedSet.has(k));
-      });
-
+      const skip = [...(sched.interactedPostUrls || []), ...(sched.pendingReviewPostUrls || [])];
+      const scan = await scanPostsWithFallback(sched.pageUrl, scheduleScanLimit(skip), skip);
+      const targetPost = scan.posts[0];
       if (!targetPost) {
-        // Các bài viết trong 48h qua đều đã được tương tác trước đó
-        const finishTime = Date.now();
-        const nextRun = new Date(finishTime + sched.intervalMinutes * 60 * 1000).toISOString();
         await api.post('/automation/facebook-posts', {
           action: 'update_schedule_progress',
           id: sched.id,
-          nextRunAt: nextRun,
+          nextRunAt: new Date(Date.now() + sched.intervalMinutes * 60000).toISOString(),
           status: 'IDLE',
-          statusMessage: `Bài viết trong ${MAX_POST_AGE_HOURS}h qua đã tương tác trước đó. Hẹn chu kỳ sau ${sched.intervalMinutes} phút.`,
+          statusMessage: scan.message || scan.error || 'Chưa đọc được danh sách bài viết.',
         });
-        fetchTasksAndStats();
         return;
       }
+      const runTask = window.electron?.startAutomationTask;
+      if (!runTask) throw new Error('Cần mở ứng dụng Topify Desktop để chạy lịch.');
 
       // 3. Có bài mới chưa tương tác! Lấy pool tài khoản LIVE
       const liveAccounts = accounts.filter(a => a.status === 'LIVE' || a.status === 'ACTIVE');
@@ -608,75 +406,52 @@ export function FacebookPostAutomationTab() {
       });
       fetchTasksAndStats();
 
-      // 5. Chạy qua Electron Runner (hoặc mô phỏng web)
-      let finalLikes = 0;
-      let finalComments = 0;
-      // @ts-ignore
-      if (window.electron && window.electron.startAutomationTask) {
-        const realProfileIds = selectedAccs.map(a => a.profileId || a.id);
-        // @ts-ignore
-        const runnerRes = await window.electron.startAutomationTask({
+      const realProfileIds = selectedAccs.map(a => a.profileId || a.id);
+      const runnerRes = await runTask({
+        taskId: newTask.id,
+        actionType: 'fb_auto_posts_interact',
+        profileIds: realProfileIds,
+        accounts: selectedAccs,
+        ...getElectronAuthContext(),
+        config: {
           taskId: newTask.id,
-          actionType: 'fb_auto_posts_interact',
-          profileIds: realProfileIds,
-          accounts: selectedAccs,
-          ...getElectronAuthContext(),
-          config: {
-            taskId: newTask.id,
-            posts: [targetPost],
-            buffActionType: 'BOTH',
-            likesPerPost: sched.likesPerPost,
-            commentsPerPost: sched.commentsPerPost,
-            comments: sched.useAiComment ? [] : sched.comments,
-            useAiComment: sched.useAiComment,
-            delaySeconds: 5,
-            concurrency: sched.concurrency,
-            randomAccounts: false, // Đã shuffle ở ngoài
-            accountsPerRun: selectedAccs.length,
-          },
-        });
+          posts: [targetPost],
+          buffActionType: 'BOTH',
+          likesPerPost: sched.likesPerPost,
+          commentsPerPost: sched.commentsPerPost,
+          comments: sched.useAiComment ? [] : sched.comments,
+          useAiComment: sched.useAiComment,
+          delaySeconds: 5,
+          concurrency: sched.concurrency,
+          randomAccounts: false, // Đã shuffle ở ngoài
+          accountsPerRun: selectedAccs.length,
+        },
+      });
 
-        finalLikes = runnerRes?.totalLikesExecuted ?? 0;
-        finalComments = runnerRes?.totalCommentsExecuted ?? 0;
+      const result = scheduleResult(runnerRes, targetPost.url);
+      await api.post('/automation/facebook-posts', {
+        action: 'update_progress',
+        taskId: newTask.id,
+        executedLikes: result.likes,
+        executedComments: result.comments,
+        status: result.confirmed ? 'DONE' : 'FAILED',
+      }).catch(() => {});
 
-        await api.post('/automation/facebook-posts', {
-          action: 'update_progress',
-          taskId: newTask.id,
-          executedLikes: finalLikes,
-          executedComments: finalComments,
-          status: 'DONE',
-        }).catch(() => {});
-      } else {
-        // Mô phỏng 5 giây nếu chạy trên Web Dashboard
-        await new Promise(r => setTimeout(r, 5000));
-        finalLikes = selectedAccs.length * sched.likesPerPost;
-        finalComments = sched.useAiComment ? 0 : selectedAccs.length * sched.commentsPerPost;
-        await api.post('/automation/facebook-posts', {
-          action: 'update_progress',
-          taskId: newTask.id,
-          executedLikes: finalLikes,
-          executedComments: finalComments,
-          status: 'DONE',
-        }).catch(() => {});
-      }
-
-      // 6. XONG HẾT TOÀN BỘ ACCOUNTS: Tính set thời gian chu kỳ tiếp theo và đánh dấu bài đã chạy!
       const finishTime = Date.now();
-      const nextRunTime = new Date(finishTime + sched.intervalMinutes * 60 * 1000).toISOString();
-      const updatedInteracted = Array.from(new Set([...(sched.interactedPostUrls || []), targetPost.url]));
-
       await api.post('/automation/facebook-posts', {
         action: 'update_schedule_progress',
         id: sched.id,
         lastRunAt: new Date(finishTime).toISOString(),
-        nextRunAt: nextRunTime,
-        lastScannedPostUrl: targetPost.url,
-        interactedPostUrls: updatedInteracted,
+        nextRunAt: new Date(finishTime + sched.intervalMinutes * 60000).toISOString(),
+        ...result.progress,
+        ...(result.confirmed && {
+          interactedPostUrls: Array.from(new Set([...(sched.interactedPostUrls || []), targetPost.url])),
+        }),
         status: 'IDLE',
-        statusMessage: `Hoàn tất (${finalLikes} Like, ${finalComments} Cmt). Chu kỳ tiếp theo sau ${sched.intervalMinutes} phút.`,
+        statusMessage: result.message,
       });
-
-      toast.success(`[${sched.pageName}] Đã hoàn thành đợt tương tác (${finalLikes} Like, ${finalComments} Cmt)! Hẹn chu kỳ tiếp theo sau ${sched.intervalMinutes} phút.`);
+      const notify = result.confirmed ? toast.success : toast.warning;
+      notify(`[${sched.pageName}] ${result.message}`);
     } catch (err: any) {
       console.error('Lỗi khi chạy lịch tự động:', err);
       toast.error(`[${sched.pageName}] Lỗi: ${err.message || 'Thất bại'}`);
@@ -690,11 +465,11 @@ export function FacebookPostAutomationTab() {
         statusMessage: `Tạm dừng do lỗi (${err.message || 'Thất bại'}). Thử lại sau ${sched.intervalMinutes} phút.`,
       }).catch(() => {});
     } finally {
+      await fetchTasksAndStats();
       isEngineProcessingRef.current = false;
       setActiveRunningScheduleId(null);
       setRunningTaskId(null);
       setQueueMessage('Hàng đợi rảnh - Sẵn sàng');
-      fetchTasksAndStats();
     }
   };
 
@@ -1397,6 +1172,11 @@ export function FacebookPostAutomationTab() {
                           </td>
 
                           <td className="px-4 py-3.5">
+                            {sched.pendingReviewPostUrls?.map(url => (
+                              <a key={url} href={url} target="_blank" rel="noreferrer" className="block text-xs text-amber-700 underline" title={url}>
+                                Kiểm tra tương tác chưa xác nhận
+                              </a>
+                            ))}
                             {sched.lastScannedPostUrl ? (
                               <div className="space-y-0.5">
                                 <a
@@ -1412,7 +1192,7 @@ export function FacebookPostAutomationTab() {
                                 </span>
                               </div>
                             ) : (
-                              <span className="text-gray-400 text-[11px]">Chưa phát hiện bài nào</span>
+                              <span className="text-gray-400 text-[11px]">Chưa xác nhận tương tác</span>
                             )}
                           </td>
 
@@ -1420,7 +1200,7 @@ export function FacebookPostAutomationTab() {
                             <div className="space-y-1">
                               {statusBadge}
                               {sched.statusMessage && (
-                                <div className="text-[10px] text-gray-500 max-w-[200px] truncate" title={sched.statusMessage}>
+                                <div className="text-[10px] text-gray-500 max-w-[200px] whitespace-normal break-words" title={sched.statusMessage}>
                                   {sched.statusMessage}
                                 </div>
                               )}

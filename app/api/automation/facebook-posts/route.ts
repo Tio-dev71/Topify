@@ -136,6 +136,7 @@ export async function GET(req: NextRequest) {
         lastRunAt: cfg.lastRunAt || null,
         nextRunAt: cfg.nextRunAt || null,
         lastScannedPostUrl: cfg.lastScannedPostUrl || null,
+        pendingReviewPostUrls: Array.isArray(cfg.pendingReviewPostUrls) ? cfg.pendingReviewPostUrls : [],
         interactedPostUrls: Array.isArray(cfg.interactedPostUrls) ? cfg.interactedPostUrls : [],
         status: !Boolean(cfg.isActive ?? true) ? 'PAUSED' : (cfg.scheduleStatus || s.status || 'IDLE'),
         statusMessage: cfg.statusMessage || '',
@@ -213,6 +214,17 @@ export async function POST(req: NextRequest) {
       });
 
       if (scrapeResult.posts.length === 0) {
+        if (scrapeResult.rateLimited) {
+          return NextResponse.json({
+            code: 'FACEBOOK_SCAN_LIMIT',
+            error: 'Nguồn quét dự phòng RapidAPI đang bị giới hạn lượt gọi (429).',
+          }, { status: 429 });
+        }
+        if (scrapeResult.unknownTimeCount) {
+          return NextResponse.json({
+            error: `Không xác định được giờ đăng của ${scrapeResult.unknownTimeCount} bài. Đã bỏ qua để giữ giới hạn ${resolvedMaxAgeHours}h.`,
+          }, { status: 422 });
+        }
         if (scrapeResult.noRecentPosts && resolvedMaxAgeHours > 0) {
           return NextResponse.json({
             success: true,
@@ -693,6 +705,7 @@ export async function POST(req: NextRequest) {
         nextRunAt,
         lastScannedPostUrl,
         interactedPostUrls,
+        pendingReviewPostUrls,
         status,
         statusMessage,
       } = body;
@@ -712,7 +725,13 @@ export async function POST(req: NextRequest) {
         lastRunAt: lastRunAt !== undefined ? lastRunAt : oldCfg.lastRunAt,
         nextRunAt: nextRunAt !== undefined ? nextRunAt : oldCfg.nextRunAt,
         lastScannedPostUrl: lastScannedPostUrl !== undefined ? lastScannedPostUrl : oldCfg.lastScannedPostUrl,
-        interactedPostUrls: Array.isArray(interactedPostUrls) ? interactedPostUrls : oldCfg.interactedPostUrls || [],
+        // Progress messages can arrive from a stale snapshot of the schedule.
+        interactedPostUrls: Array.isArray(interactedPostUrls)
+          ? Array.from(new Set([...(oldCfg.interactedPostUrls || []), ...interactedPostUrls]))
+          : oldCfg.interactedPostUrls || [],
+        pendingReviewPostUrls: Array.isArray(pendingReviewPostUrls)
+          ? Array.from(new Set([...(oldCfg.pendingReviewPostUrls || []), ...pendingReviewPostUrls]))
+          : oldCfg.pendingReviewPostUrls || [],
         scheduleStatus: status !== undefined ? status : oldCfg.scheduleStatus,
         statusMessage: statusMessage !== undefined ? statusMessage : oldCfg.statusMessage,
       };

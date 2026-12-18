@@ -22,6 +22,7 @@ const {
 const { getOrCreateDeviceProfile, injectDeviceFingerprint } = require('./device-fingerprint');
 const {
   DEFAULT_MAX_POST_AGE_HOURS,
+  extractPostDedupeKeys,
   pickBestPostDate,
   isPostWithinMaxAge,
 } = require('./fb-post-time');
@@ -629,9 +630,11 @@ async function runAutomationStub(profileId, actionType, config, accountData, aut
         const interactRes = await taskFbAutoPostsInteract(page, config, safeProfileId);
         console.log(`[Automation] Hoàn thành fb_auto_posts_interact cho ${safeProfileId}:`, interactRes);
         return {
-          success: true,
+          success: Boolean(interactRes?.success),
           profileId: safeProfileId,
-          message: 'Hoạt động thành công',
+          alreadyInteracted: Boolean(interactRes?.alreadyInteracted),
+          needsReview: Boolean(interactRes?.needsReview),
+          message: interactRes?.success ? 'Đã xác nhận tương tác' : 'Chưa xác nhận được tương tác',
           totalLikesDone: interactRes?.totalLikesDone || 0,
           totalCommentsDone: interactRes?.totalCommentsDone || 0,
           totalCost: interactRes?.totalCost || 0,
@@ -879,6 +882,7 @@ function cleanScannedPostUrl(rawUrl, fallbackBaseUrl) {
 async function extractPostsFromLoadedPage(page, baseUrl, limit = 5, maxAgeHours = DEFAULT_MAX_POST_AGE_HOURS) {
   const collected = [];
   const seenKeys = new Set();
+  const unknownKeys = new Set();
   const filteredOldKeys = new Set();
   const resolvedMaxAgeHours = Number(maxAgeHours) > 0 ? Number(maxAgeHours) : 0;
 
@@ -995,24 +999,22 @@ async function extractPostsFromLoadedPage(page, baseUrl, limit = 5, maxAgeHours 
           if (txt) dateCandidates.push(txt);
         }
 
-        const headerLines = (art.innerText || '')
-          .split('\n')
-          .map((l) => l.trim())
-          .filter((l) => l && l.length <= 70)
-          .slice(0, 8);
-        for (const hl of headerLines) {
-          dateCandidates.push(hl);
-        }
+        // Never let dates in the body or a nested comment override the post's time.
+        const headerDates = Array.from(art.querySelectorAll('h2, h3, h4, [role="heading"]'))
+          .filter(el => el.closest('[role="article"]') === art)
+          .map(el => (el.parentElement?.innerText || '').trim())
+          .filter(text => text.length <= 160)
+          .flatMap(text => text.split(/[·\n]/).map(part => part.trim()));
 
         items.push({
           mainLink: links[0],
           content: content || 'Bài viết trên Facebook',
           mediaUrl: imgs[0] || null,
-          dateCandidates,
+          dateCandidates, headerDates,
         });
       }
       return items;
-    }).catch(() => []);
+    });
 
     for (const item of articles) {
       const cleanLink = cleanScannedPostUrl(item.mainLink, baseUrl);
@@ -1029,12 +1031,20 @@ async function extractPostsFromLoadedPage(page, baseUrl, limit = 5, maxAgeHours 
           cleanLink.includes('story_fbid'));
 
       if (!isPostLink || seenKeys.has(cleanLink)) continue;
-      seenKeys.add(cleanLink);
 
-      const { date: parsedDate, known: postedAtKnown } = pickBestPostDate(item.dateCandidates || []);
+      const primary = pickBestPostDate(item.dateCandidates || []);
+      const { date: parsedDate, known: postedAtKnown } = primary.known
+        ? primary : pickBestPostDate(item.headerDates || []);
       const safeDate = parsedDate || new Date();
 
-      if (resolvedMaxAgeHours > 0 && !isPostWithinMaxAge(safeDate, resolvedMaxAgeHours, postedAtKnown)) {
+      // React can populate the timestamp after the link. Recheck unknowns on the next scroll.
+      if (resolvedMaxAgeHours && resolvedMaxAgeHours > 0 && !postedAtKnown) {
+        unknownKeys.add(cleanLink);
+        continue;
+      }
+      unknownKeys.delete(cleanLink);
+      seenKeys.add(cleanLink);
+      if (resolvedMaxAgeHours && resolvedMaxAgeHours > 0 && !isPostWithinMaxAge(safeDate, resolvedMaxAgeHours, postedAtKnown)) {
         filteredOldKeys.add(cleanLink);
         continue;
       }
@@ -1068,7 +1078,20 @@ async function extractPostsFromLoadedPage(page, baseUrl, limit = 5, maxAgeHours 
     avatarUrl,
     posts: collected.slice(0, limit),
     filteredOutOldCount: filteredOldKeys.size,
+    unknownTimeCount: unknownKeys.size,
   };
+}
+
+function emptyScanResult(res, hours, source) {
+  const base = { ...res, source, posts: [] };
+  if (res.unknownTimeCount) {
+    return { ...base, success: false, error: `Chưa đọc được giờ đăng của ${res.unknownTimeCount} bài.` };
+  }
+  if (res.filteredOutOldCount) {
+    return { ...base, success: true, noRecentPosts: true,
+      message: `Chỉ đọc được ${res.filteredOutOldCount} bài ngoài khoảng ${hours}h.` };
+  }
+  return { ...base, success: false, error: 'Không đọc được bài nào trên trang hoặc nhóm.' };
 }
 
 /**
@@ -1080,6 +1103,7 @@ async function scanFacebookPostsLocal({
   limit = 5,
   maxAgeHours = DEFAULT_MAX_POST_AGE_HOURS,
   accounts = [],
+  skipUrls = [],
   authToken,
   workspaceId,
 } = {}) {
@@ -1093,6 +1117,7 @@ async function scanFacebookPostsLocal({
 
   // Tier 1: Mở trình duyệt sạch headless bằng IP máy người dùng (nhanh, không đụng vào profile nick)
   let anonymousBrowser = null;
+  let anonymousResult = null;
   try {
     const launchOpts = {
       headless: true,
@@ -1121,31 +1146,12 @@ async function scanFacebookPostsLocal({
 
     if (!page.url().includes('/login') && !page.url().includes('checkpoint')) {
       const res = await extractPostsFromLoadedPage(page, navUrl, limit, resolvedMaxAgeHours);
-      if (res.posts.length > 0) {
-        console.log(`[LocalScan] ✅ Quét thành công ${res.posts.length} bài trong ${resolvedMaxAgeHours}h qua Playwright cục bộ (anonymous).`);
-        return {
-          success: true,
-          pageName: res.pageName,
-          avatarUrl: res.avatarUrl,
-          posts: res.posts,
-          filteredOutOldCount: res.filteredOutOldCount,
-          noRecentPosts: false,
-          source: 'local_playwright',
-        };
-      }
-      if (res.filteredOutOldCount > 0) {
-        console.log(`[LocalScan] Trang không có bài viết nào trong ${resolvedMaxAgeHours}h qua (đã lọc ${res.filteredOutOldCount} bài cũ).`);
-        return {
-          success: true,
-          pageName: res.pageName,
-          avatarUrl: res.avatarUrl,
-          posts: [],
-          filteredOutOldCount: res.filteredOutOldCount,
-          noRecentPosts: true,
-          message: `Không có bài viết mới nào trong vòng ${resolvedMaxAgeHours}h qua.`,
-          source: 'local_playwright',
-        };
-      }
+      anonymousResult = res.posts.length
+        ? { ...res, success: true, noRecentPosts: false, source: 'local_playwright' }
+        : emptyScanResult(res, resolvedMaxAgeHours, 'local_playwright');
+      const skipped = new Set(skipUrls.flatMap(url => Array.from(extractPostDedupeKeys(url))));
+      const hasUnseen = res.posts.some(p => !Array.from(extractPostDedupeKeys(p.url)).some(k => skipped.has(k)));
+      if (hasUnseen || (!navUrl.includes('/groups/') && anonymousResult.success)) return anonymousResult;
     } else {
       console.log(`[LocalScan] Facebook yêu cầu đăng nhập (${page.url()}), chuyển sang thử bằng profile nick LIVE...`);
     }
@@ -1163,6 +1169,7 @@ async function scanFacebookPostsLocal({
     : [];
 
   if (liveAccounts.length === 0) {
+    if (anonymousResult) return anonymousResult;
     return { success: false, posts: [], error: 'Không quét được bài (Group yêu cầu đăng nhập và chưa có nick LIVE).' };
   }
 
@@ -1247,19 +1254,8 @@ async function scanFacebookPostsLocal({
           source: 'local_playwright_auth',
         };
       }
-      if (res.filteredOutOldCount > 0) {
-        return {
-          success: true,
-          pageName: res.pageName,
-          avatarUrl: res.avatarUrl,
-          posts: [],
-          filteredOutOldCount: res.filteredOutOldCount,
-          noRecentPosts: true,
-          message: `Không có bài viết mới nào trong vòng ${resolvedMaxAgeHours}h qua.`,
-          source: 'local_playwright_auth',
-        };
-      }
-      return { success: false, posts: [], error: 'Không tìm thấy bài viết mới nào trong trang/nhóm.' };
+      if (anonymousResult?.posts.length && !res.unknownTimeCount) return anonymousResult;
+      return emptyScanResult(res, resolvedMaxAgeHours, 'local_playwright_auth');
     } finally {
       await page.close().catch(() => {});
     }
@@ -1275,4 +1271,4 @@ async function scanFacebookPostsLocal({
   }
 }
 
-module.exports = { startAutomationTask, stopTask, getRunningTasks, scanFacebookPostsLocal };
+module.exports = { extractPostsFromLoadedPage, emptyScanResult, startAutomationTask, stopTask, getRunningTasks, scanFacebookPostsLocal };

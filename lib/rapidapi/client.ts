@@ -55,7 +55,7 @@ export const getFacebookPageInfo = async (pageUrlOrId: string) => {
     });
     return response.data;
   } catch (error) {
-    console.error('Error fetching Facebook page info:', error);
+    console.error('Error fetching Facebook page info:', axios.isAxiosError(error) ? error.response?.status : 'request failed');
     throw error;
   }
 };
@@ -68,7 +68,7 @@ export const getFacebookGroupDetails = async (groupUrl: string) => {
     });
     return response.data;
   } catch (error) {
-    console.error('Error fetching Facebook group details:', error);
+    console.error('Error fetching Facebook group details:', axios.isAxiosError(error) ? error.response?.status : 'request failed');
     throw error;
   }
 };
@@ -92,7 +92,7 @@ export const getFacebookPagePosts = async (pageUrlOrId: string, cursor?: string)
     });
     return response.data;
   } catch (error) {
-    console.error('Error fetching Facebook page posts:', error);
+    console.error('Error fetching Facebook page posts:', axios.isAxiosError(error) ? error.response?.status : 'request failed');
     throw error;
   }
 };
@@ -122,7 +122,7 @@ export const getFacebookGroupPosts = async (groupUrlOrId: string, cursor?: strin
     });
     return response.data;
   } catch (error) {
-    console.error('Error fetching Facebook group posts:', error);
+    console.error('Error fetching Facebook group posts:', axios.isAxiosError(error) ? error.response?.status : 'request failed');
     throw error;
   }
 };
@@ -142,6 +142,7 @@ export const getFacebookDeepPosts = async (targetUrlOrId: string, options: DeepS
   const allPosts: any[] = [];
   let cursor: string | undefined = undefined;
   let pageNum = 0;
+  let rateLimited = false;
 
   // Pre-resolve page_id or group_id once to avoid resolving on every page iteration
   let resolvedId = targetUrlOrId;
@@ -202,12 +203,14 @@ export const getFacebookDeepPosts = async (targetUrlOrId: string, options: DeepS
         break;
       }
     } catch (pageErr) {
-      console.warn(`[getFacebookDeepPosts] Page ${pageNum} error:`, pageErr);
+      const status = axios.isAxiosError(pageErr) ? pageErr.response?.status : undefined;
+      rateLimited = status === 429;
+      console.warn(`[getFacebookDeepPosts] Page ${pageNum} error:`, status || 'request failed');
       break;
     }
   }
 
-  return { posts: allPosts, pagesScanned: pageNum };
+  return { posts: allPosts, pagesScanned: pageNum, ...(rateLimited ? { rateLimited } : {}) };
 };
 
 

@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { scrapeFacebookPostsUnified } from '@/lib/facebook-scraper';
 import { NextRequest } from 'next/server';
 import {
   GET,
@@ -195,6 +196,31 @@ describe('Facebook Automation: Scan Latest Posts & Auto Like (50đ) / Comment (7
       expect(data.posts[0]).toHaveProperty('content');
       expect(data.posts[0]).toHaveProperty('likesCount');
       expect(data.posts[0]).toHaveProperty('commentsCount');
+    });
+
+    it.each([
+      [429, { rateLimited: true }],
+      [422, { unknownTimeCount: 2 }],
+    ] as const)('reports incomplete scans as %i', async (status, fields) => {
+      vi.mocked(scrapeFacebookPostsUnified).mockResolvedValueOnce({
+        pageName: 'group', avatarUrl: null, source: 'playwright', posts: [], ...fields,
+      });
+      const res = await POST(new NextRequest('http://localhost/api/automation/facebook-posts', {
+        method: 'POST', body: JSON.stringify({ action: 'scan', targetUrl: 'https://facebook.com/groups/1/' }),
+      }));
+      expect(res.status).toBe(status);
+      expect((await res.json()).error).toBeTruthy();
+    });
+
+    it('preserves prior schedule history and keeps uncertain submissions separate', async () => {
+      mockTasks.push({ id: 's1', type: 'fb_page_schedule', config: { interactedPostUrls: ['a'] } });
+      for (const change of [{ interactedPostUrls: ['b'] }, { pendingReviewPostUrls: ['c'] }, { status: 'IDLE' }]) {
+        await POST(new NextRequest('http://localhost/api/automation/facebook-posts', {
+          method: 'POST', body: JSON.stringify({ action: 'update_schedule_progress', id: 's1', ...change }),
+        }));
+      }
+      expect(mockTasks[0].config.interactedPostUrls).toEqual(['a', 'b']);
+      expect(mockTasks[0].config.pendingReviewPostUrls).toEqual(['c']);
     });
 
     it('rejects scanning without targetUrl or pageId', async () => {

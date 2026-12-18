@@ -33,6 +33,11 @@ vi.mock('@/lib/audit-log', () => ({
   recordAuditLog: vi.fn(),
 }));
 
+// These cases exercise the sync fallback. Keep the primary scraper offline.
+vi.mock('@/lib/facebook-scraper', () => ({
+  scrapeFacebookPostsUnified: vi.fn().mockResolvedValue({ posts: [] }),
+}));
+
 vi.mock('@/lib/rapidapi/client', () => ({
   getFacebookDeepPosts: vi.fn(),
   getFacebookPagePosts: vi.fn(),

@@ -1,0 +1,81 @@
+import { describe, expect, it, vi } from 'vitest';
+import {
+  scanSources, scheduleResult, scheduleScanLimit,
+} from '../../../electron-app/frontend/src/components/automation/facebookSchedule';
+import { getFacebookDeepPosts, rapidApiClient } from '@/lib/rapidapi/client';
+
+const post = (id: number, age = 10) => ({
+  id: String(id), content: 'Logo Festival Hoa Đà Lạt',
+  url: `https://www.facebook.com/groups/1/posts/${id}/`,
+  postedAt: new Date(Date.now() - age * 3600000).toISOString(),
+});
+
+describe('scheduled Facebook scans', () => {
+  it('finds a 10-hour post after the first five, skipping alternative links to the same IDs', async () => {
+    const posts = [1, 2, 3, 4, 5, 6].map(id => post(id));
+    const skip = posts.slice(0, 5).map(p => p.url.replace('www.', 'm.').replace('/posts/', '/permalink/') + '?ref=test');
+    const fallback = vi.fn();
+    const result = await scanSources([
+      async () => ({ success: true, posts: posts.slice(0, scheduleScanLimit(skip)) }), fallback,
+    ], skip);
+    expect(result.posts).toEqual([posts[5]]);
+    expect(fallback).not.toHaveBeenCalled();
+  });
+
+  it('tries another source when only old, unknown or handled posts are returned', async () => {
+    const fresh = post(4);
+    for (const first of [
+      { success: true, posts: [], noRecentPosts: true },
+      { success: true, posts: [post(1), post(2, 49), { ...post(3), postedAtKnown: false }] },
+      { success: false, error: 'HTTP 429' },
+    ]) {
+      const result = await scanSources([async () => first, async () => ({ success: true, posts: [fresh] })], [post(1).url]);
+      expect(result.posts).toEqual([fresh]);
+    }
+  });
+
+  it('keeps the scan error distinct from no recent posts', async () => {
+    const result = await scanSources([
+      async () => ({ success: false, error: 'Cần đăng nhập' }),
+      async () => { throw { response: { data: { error: 'RapidAPI 429' } } }; },
+    ]);
+    expect(result.error).toContain('RapidAPI 429');
+    expect(result.error).toContain('Cần đăng nhập');
+    expect(result.noRecentPosts).toBeFalsy();
+    const old = await scanSources([async () => ({ success: true, posts: [post(2, 49)] })]);
+    expect(old.noRecentPosts).toBe(true);
+    expect(old.posts).toEqual([]);
+  });
+
+  it('never retries a confirmed or pending post using a different link', async () => {
+    const skip = ['https://facebook.com/story.php?story_fbid=6&id=1'];
+    const result = await scanSources([async () => ({ success: true, posts: [post(6)] })], skip);
+    expect(result.posts).toEqual([]);
+    expect(result.message).toContain('bỏ qua 1 bài');
+  });
+
+  it('records only confirmed interactions and keeps ambiguous clicks separate', () => {
+    const url = post(6).url;
+    expect(scheduleResult(undefined, url).progress).toEqual({});
+    expect(scheduleResult({totalLikesExecuted: 0, totalCommentsExecuted: 0}, url).progress).toEqual({});
+    expect(scheduleResult({results: [{ needsReview: true }]}, url).progress).toEqual({ pendingReviewPostUrls: [url] });
+    for (const result of [{ totalLikesExecuted: 1 }, { totalCommentsExecuted: 1 }, { results: [{ alreadyInteracted: true }] }]) {
+      expect(scheduleResult(result, url).progress).toEqual({ interactedPostUrls: [url], lastScannedPostUrl: url });
+    }
+  });
+
+  it('propagates a group posts 429 without logging request headers', async () => {
+    const get = vi.spyOn(rapidApiClient, 'get').mockRejectedValue({ isAxiosError: true, response: { status: 429 }, headers: { secret: 'redact' } });
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const response = await getFacebookDeepPosts('https://www.facebook.com/groups/123/');
+      expect(response.rateLimited).toBe(true);
+      expect(JSON.stringify([error.mock.calls, warn.mock.calls])).not.toContain('redact');
+    } finally {
+      get.mockRestore();
+      error.mockRestore();
+      warn.mockRestore();
+    }
+  });
+});
