@@ -1,4 +1,4 @@
-import { DEFAULT_MODEL, getNineRouterClient } from '@/lib/ai/9router';
+import { CHAT_MODEL, getNineRouterClient } from '@/lib/ai/9router';
 import { studioAccess, studioError } from '@/lib/ai/studio-auth';
 
 export async function GET() {
@@ -7,13 +7,13 @@ export async function GET() {
     const start = Date.now();
     const client = getNineRouterClient(10000);
     const list = client ? await client.models.list().catch(() => null) : null;
-    const online = list?.data?.some(item => item.id === DEFAULT_MODEL) ?? false;
+    const online = list?.data?.some(item => item.id === CHAT_MODEL) ?? false;
     const gateway = {
-      activeModel: DEFAULT_MODEL, isConfigured: !!client, status: online ? 'ONLINE' : 'OFFLINE',
+      activeModel: CHAT_MODEL, isConfigured: !!client, status: online ? 'ONLINE' : 'OFFLINE',
       latencyMs: list ? Date.now() - start : null,
     };
     return Response.json({ success: online, gateway, latencyMs: gateway.latencyMs,
-      models: online ? [{ id: DEFAULT_MODEL, name: DEFAULT_MODEL, isDefault: true }] : [] });
+      models: online ? [{ id: CHAT_MODEL, name: CHAT_MODEL, isDefault: true }] : [] });
   } catch (e) { return studioError(e); }
 }
 

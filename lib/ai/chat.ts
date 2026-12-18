@@ -1,4 +1,4 @@
-import { DEFAULT_MODEL, getNineRouterClient, isInvalidModelSystemReply } from './9router';
+import { CHAT_MODEL, getNineRouterClient, isInvalidModelSystemReply } from './9router';
 import type { AiChatMessage, AiChatSession } from './topify-ai-engine';
 import { StudioError } from './studio-auth';
 
@@ -33,8 +33,8 @@ export async function completeTurn(session: AiChatSession, question: string, sig
   const client = getNineRouterClient(45000);
   if (!client) throw new StudioError(503, unavailable);
   const options = { signal: AbortSignal.any([signal, AbortSignal.timeout(50000)]) };
-  const params = { model: DEFAULT_MODEL, messages: chatContext(session, question), temperature: 0.7 };
-  let content = '', model = DEFAULT_MODEL, tokens: number | undefined, finished = false;
+  const params = { model: CHAT_MODEL, messages: chatContext(session, question), temperature: 0.7 };
+  let content = '', model = CHAT_MODEL, tokens: number | undefined, finished = false;
   try {
     if (onDelta) {
       const stream = await client.chat.completions.create({

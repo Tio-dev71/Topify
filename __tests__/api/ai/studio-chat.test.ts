@@ -11,6 +11,7 @@ const { auth, user, create, rows } = vi.hoisted(() => ({
 vi.mock('@/lib/auth', () => ({ auth }));
 vi.mock('@/lib/ai/9router', async importOriginal => ({
   ...await importOriginal<typeof import('@/lib/ai/9router')>(),
+  CHAT_MODEL: 'dedicated-chat',
   getNineRouterClient: () => ({ chat: { completions: { create } } }),
 }));
 vi.mock('@/lib/db', () => {
@@ -92,6 +93,7 @@ describe('AI Studio per-user conversations', () => {
     const reply = await post({ sessionId: id, message: 'Hello' });
     expect((await reply.json()).reply).toMatchObject({ modelUsed: 'real-model', tokens: 42 });
     expect((await (await read(id)).json()).session.messages).toHaveLength(3);
+    expect(create.mock.calls[0][0].model).toBe('dedicated-chat');
     expect(create.mock.calls[0][0].messages[0].content).toContain('Kỹ Thuật');
   });
 

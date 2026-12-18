@@ -105,6 +105,8 @@ export function cleanJsonOutput(text: string): string {
 
 export const DEFAULT_MODEL = process.env.NINE_ROUTER_MODEL?.trim() || 'mainTop';
 
+export const CHAT_MODEL = process.env.NINE_ROUTER_CHAT_MODEL?.trim() || DEFAULT_MODEL;
+
 export function isInvalidModelSystemReply(text: string): boolean {
   const lower = (text || '').toLowerCase();
   return (
