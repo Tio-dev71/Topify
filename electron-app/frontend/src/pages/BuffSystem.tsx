@@ -300,7 +300,7 @@ export default function BuffSystem() {
                   if (accId) newlyUsedIds.push(accId);
                 }
               } else if (order.actionType === 'COMMENT') {
-                if (r.commented || r.success) {
+                if (r.commented) {
                   newlyConfirmedCount++;
                   if (accId) newlyUsedIds.push(accId);
                 }
@@ -634,7 +634,7 @@ export default function BuffSystem() {
                     </div>
                   ) : (
                     <p className="text-xs text-purple-600">
-                      Topify AI sẽ tự động phân tích bài viết và tạo nội dung bình luận khen ngợi tự nhiên theo ngữ cảnh.
+                      AI trả lời theo nội dung bài viết. Nếu thiếu ngữ cảnh hoặc AI gặp lỗi, ứng dụng sẽ bỏ qua lượt bình luận.
                     </p>
                   )}
                 </div>

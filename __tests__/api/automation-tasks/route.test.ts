@@ -5,10 +5,13 @@ import { prisma } from '@/lib/db';
 import { auth } from '@/lib/auth';
 import { describe, expect, it, vi, beforeEach } from 'vitest';
 
+vi.mock('@/lib/audit-log', () => ({ recordAuditLog: vi.fn() }));
+
 vi.mock('@/lib/db', () => {
   const mockPrisma = {
     automationTask: {
       findMany: vi.fn(),
+      findFirst: vi.fn().mockResolvedValue({ id: 't1', workspaceId: 'w1' }),
       create: vi.fn(),
       update: vi.fn(),
     },
@@ -41,7 +44,7 @@ describe('/api/automation-tasks API', () => {
     });
 
     it('should return tasks list', async () => {
-      vi.mocked(auth).mockResolvedValue({ user: { id: 'u1' } } as any);
+      vi.mocked(auth).mockResolvedValue({ user: { id: 'u1', workspaceId: 'w1' } } as any);
       const tasks = [{ id: 't1' }, { id: 't2' }];
       vi.mocked(prisma.automationTask.findMany).mockResolvedValue(tasks as any);
       
@@ -49,11 +52,11 @@ describe('/api/automation-tasks API', () => {
       const res = await GET(req);
       expect(res.status).toBe(200);
       expect(await res.json()).toEqual(tasks);
-      expect(prisma.automationTask.findMany).toHaveBeenCalledWith({ orderBy: { createdAt: 'desc' } });
+      expect(prisma.automationTask.findMany).toHaveBeenCalledWith({ where: { workspaceId: 'w1' }, orderBy: { createdAt: 'desc' } });
     });
 
     it('should return 500 on db error', async () => {
-      vi.mocked(auth).mockResolvedValue({ user: { id: 'u1' } } as any);
+      vi.mocked(auth).mockResolvedValue({ user: { id: 'u1', workspaceId: 'w1' } } as any);
       vi.mocked(prisma.automationTask.findMany).mockRejectedValue(new Error('db err'));
       
       const req = createRequest('GET', 'http://localhost/api/automation-tasks');
@@ -71,7 +74,7 @@ describe('/api/automation-tasks API', () => {
     });
 
     it('should return 400 for invalid payload', async () => {
-      vi.mocked(auth).mockResolvedValue({ user: { id: 'u1' } } as any);
+      vi.mocked(auth).mockResolvedValue({ user: { id: 'u1', workspaceId: 'w1' } } as any);
       
       const payloads = [
         {},
@@ -88,7 +91,7 @@ describe('/api/automation-tasks API', () => {
     });
 
     it('should create task successfully', async () => {
-      vi.mocked(auth).mockResolvedValue({ user: { id: 'u1' } } as any);
+      vi.mocked(auth).mockResolvedValue({ user: { id: 'u1', workspaceId: 'w1' } } as any);
       const newTask = { id: 't1', name: 'Task', type: 'T', config: { x: 1 }, profileIds: ['p1'] };
       vi.mocked(prisma.automationTask.create).mockResolvedValue(newTask as any);
       
@@ -105,14 +108,17 @@ describe('/api/automation-tasks API', () => {
           config: { x: 1 },
           profileIds: ['p1'],
           status: 'IDLE',
+          userId: 'u1',
+          workspaceId: 'w1',
         }
       });
     });
   });
 
   describe('PATCH', () => {
-    // Note: The implementation of PATCH in route.ts does NOT check for auth! 
-    // We are testing its current behavior.
+    beforeEach(() => {
+      vi.mocked(auth).mockResolvedValue({ user: { id: 'u1', workspaceId: 'w1' } } as any);
+    });
     it('should return 400 if id is missing', async () => {
       const req = createRequest('PATCH', 'http://localhost/api/automation-tasks', {});
       const res = await PATCH(req);

@@ -131,7 +131,7 @@ export async function GET(req: NextRequest) {
         useAiComment: Boolean(cfg.useAiComment ?? true),
         likesPerPost: Number(cfg.likesPerPost) || 1,
         commentsPerPost: Number(cfg.commentsPerPost) || 1,
-        comments: cfg.comments || [],
+        comments: (cfg.useAiComment ?? true) ? [] : cfg.comments || [],
         isActive: Boolean(cfg.isActive ?? true),
         lastRunAt: cfg.lastRunAt || null,
         nextRunAt: cfg.nextRunAt || null,
@@ -334,13 +334,7 @@ export async function POST(req: NextRequest) {
         })),
         likesPerPost: Number(likesPerPost),
         commentsPerPost: Number(commentsPerPost),
-        comments: Array.isArray(comments) && comments.length > 0 ? comments : [
-          'Tuyệt vời quá ad ơi!',
-          'Thông tin rất hữu ích, cảm ơn page đã chia sẻ!',
-          'Quan tâm ạ, cho mình xin thêm thông tin!',
-          'Đỉnh chóp luôn, follow page lâu rồi!',
-          'Hay quá, ủng hộ page nhiệt tình!',
-        ],
+        comments: !useAiComment && Array.isArray(comments) ? comments : [],
         useAiComment: Boolean(useAiComment),
         delaySeconds: Number(delaySeconds) || 5,
         billing: {
@@ -447,7 +441,7 @@ export async function POST(req: NextRequest) {
     // ACTION 4: DEDUCT WALLET BALANCE FOR AUTOMATION CHARGES
     // ========================================================
     if (action === 'pay') {
-      const { taskId, amount } = body;
+      const { taskId } = body;
       if (!taskId) {
         return NextResponse.json({ error: 'Thiếu taskId để thanh toán.' }, { status: 400 });
       }
@@ -462,7 +456,7 @@ export async function POST(req: NextRequest) {
 
       const cfg: any = task.config || {};
       const billing: any = cfg.billing || {};
-      const payAmount = Number(amount || billing.executedCost || billing.totalCost || 0);
+      const payAmount = Number(billing.executedCost ?? 0);
 
       if (payAmount <= 0) {
         return NextResponse.json({ error: 'Số tiền thanh toán phải lớn hơn 0.' }, { status: 400 });
@@ -505,7 +499,7 @@ export async function POST(req: NextRequest) {
         },
       });
 
-      const txDescription = `Thanh toán Automation Facebook: ${billing.executedLikes || billing.likesCount || 0} Like (x50đ) & ${billing.executedComments || billing.commentsCount || 0} Comment (x70đ)`;
+      const txDescription = `Thanh toán Automation Facebook: ${billing.executedLikes ?? 0} Like (x50đ) & ${billing.executedComments ?? 0} Comment (x70đ)`;
 
       const transaction = await prisma.walletTransaction.create({
         data: {
@@ -591,7 +585,7 @@ export async function POST(req: NextRequest) {
           useAiComment: Boolean(useAiComment),
           likesPerPost: Math.max(0, Number(likesPerPost) || 1),
           commentsPerPost: Math.max(0, Number(commentsPerPost) || 1),
-          comments: Array.isArray(comments) && comments.length > 0 ? comments : (oldCfg.comments || []),
+          comments: !useAiComment && Array.isArray(comments) ? comments : [],
           isActive: Boolean(isActive),
         };
 
@@ -620,13 +614,7 @@ export async function POST(req: NextRequest) {
           useAiComment: Boolean(useAiComment),
           likesPerPost: Math.max(0, Number(likesPerPost) || 1),
           commentsPerPost: Math.max(0, Number(commentsPerPost) || 1),
-          comments: Array.isArray(comments) && comments.length > 0 ? comments : [
-            'Bài viết rất hay và ý nghĩa!',
-            'Thông tin cực kỳ kịp thời và chính xác',
-            'Nội dung bổ ích quá, hóng các bài tiếp theo ạ',
-            'Chuẩn luôn ad ơi, thả tim cho bài viết',
-            'Cảm ơn page đã chia sẻ!',
-          ],
+          comments: !useAiComment && Array.isArray(comments) ? comments : [],
           isActive: Boolean(isActive),
           lastRunAt: null,
           nextRunAt: new Date(Date.now() + 5000).toISOString(), // Lần đầu quét ngay sau 5 giây

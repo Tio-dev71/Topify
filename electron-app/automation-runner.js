@@ -618,7 +618,7 @@ async function runAutomationStub(profileId, actionType, config, accountData, aut
         return {
           success: Boolean(buffRes?.success),
           profileId: safeProfileId,
-          message: buffRes?.alreadyLiked ? 'Bài viết đã được thích từ trước' : 'Hoạt động thành công',
+          message: buffRes?.commentSkipped ? 'Bỏ qua bình luận vì chưa có nội dung phù hợp' : buffRes?.alreadyLiked ? 'Bài viết đã được thích từ trước' : 'Hoạt động thành công',
           liked: Boolean(buffRes?.liked),
           alreadyLiked: Boolean(buffRes?.alreadyLiked),
           commented: Boolean(buffRes?.commented),

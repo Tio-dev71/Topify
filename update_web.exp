@@ -7,7 +7,8 @@ expect {
         exp_continue
     }
     "password:" {
-        send "Topmediacto!!!\r"
+        if {![info exists env(TOPIFY_SSH_PASSWORD)]} { exit 1 }
+        send -- "$env(TOPIFY_SSH_PASSWORD)\r"
         exp_continue
     }
     eof

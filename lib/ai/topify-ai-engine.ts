@@ -1,4 +1,3 @@
-import OpenAI from 'openai';
 import { getNineRouterClient, isNineRouterConfigured, cleanJsonOutput } from './9router';
 
 // =========================================================================
@@ -11,6 +10,8 @@ export interface AiChatMessage {
   content: string;
   createdAt: string;
   modelUsed?: string;
+  tokens?: number;
+  latencyMs?: number;
 }
 
 export interface AiPersonaItem {
@@ -142,27 +143,6 @@ export interface RepurposedPackage {
   createdAt: string;
 }
 
-export interface AiModelItem {
-  id: string;
-  name: string;
-  provider: 'OpenAI' | 'Anthropic' | 'Google' | 'DeepSeek';
-  contextWindow: string;
-  latencyMs: number;
-  creditsPer1kTokens: number;
-  recommendedFor: string;
-  isDefault: boolean;
-}
-
-export interface AiGatewayStatus {
-  isConfigured: boolean;
-  gatewayUrl: string;
-  activeModel: string;
-  latencyMs: number;
-  todayTokensUsed: number;
-  remainingCredits: number;
-  status: 'ONLINE' | 'FALLBACK_HEURISTIC';
-}
-
 export interface AdminAiStudioSettings {
   // F157: Video Script
   scriptSystemPrompt: string;
@@ -191,7 +171,7 @@ export interface AdminAiStudioSettings {
 // =========================================================================
 
 class TopifyAiStore {
-  private defaultPersonas: AiPersonaItem[] = [
+  readonly defaultPersonas: AiPersonaItem[] = [
     {
       id: 'MARKETING_STRATEGIST',
       name: 'Chiến Lược Gia Marketing',
@@ -230,7 +210,6 @@ class TopifyAiStore {
     },
   ];
 
-  private customPersonas: AiPersonaItem[] = [];
 
   private adminSettings: AdminAiStudioSettings = {
     scriptSystemPrompt: 'Bạn là Giám đốc Sáng tạo kịch bản TikTok/Reels triệu view hàng đầu. Hãy tạo kịch bản 3 phần sắc nét (Hook 3s gây tò mò, Body 3 bước giải pháp, CTA kêu gọi hành động) được tối ưu cho thuật toán giữ chân người xem của TikTok.',
@@ -284,57 +263,6 @@ class TopifyAiStore {
       'Hướng dẫn 3 bước chăm sóc da buổi sáng chuẩn Hàn Quốc'
     ],
   };
-
-  private sessions: AiChatSession[] = [
-    {
-      id: 'session-demo-1',
-      title: 'Tư vấn chiến lược Content TikTok Shop Mega Sale',
-      persona: 'MARKETING_STRATEGIST',
-      personaName: 'Chiến Lược Gia Marketing',
-      systemPrompt: 'Bạn là Giám đốc Marketing kỳ cựu với 15 năm kinh nghiệm thực chiến trong các chiến dịch đa kênh tại Việt Nam. Bạn tư vấn dựa trên số liệu, ROI thực tế, xây dựng phễu khách hàng bền vững và đề xuất các giải pháp tăng trưởng thực thi được ngay.',
-      createdAt: new Date(Date.now() - 3600000 * 5).toISOString(),
-      updatedAt: new Date(Date.now() - 3600000 * 2).toISOString(),
-      messages: [
-        {
-          id: 'msg-1',
-          role: 'user',
-          content: 'Làm sao để đẩy mạnh doanh số TikTok Shop đợt sale cuối tháng này cho ngành mỹ phẩm?',
-          createdAt: new Date(Date.now() - 3600000 * 5).toISOString(),
-        },
-        {
-          id: 'msg-2',
-          role: 'assistant',
-          content: 'Chào bạn! Để bùng nổ doanh số TikTok Shop ngành mỹ phẩm đợt này, tôi gợi ý 3 chiến thuật cốt lõi:\n\n1. **Chuỗi Video Teaser 3 ngày trước sale:** Tập trung vào nỗi đau da dầu mụn mùa hè, sử dụng Hook gây tò mò trong 3 giây đầu.\n2. **Kịch bản Live Stream Flash Sale:** Chuẩn bị deal chớp nhoáng 9k/19k đầu phiên để kéo tương tác và giữ chân người xem.\n3. **Tận dụng tính năng Topify Automation:** Tự động gửi tin nhắn kèm voucher giảm 15% cho mọi khách để lại bình luận hỏi giá!',
-          createdAt: new Date(Date.now() - 3600000 * 5 + 2000).toISOString(),
-          modelUsed: 'Topify AI Ultra',
-        },
-      ],
-    },
-    {
-      id: 'session-demo-2',
-      title: 'Soạn kịch bản Telesales chốt đơn VIP',
-      persona: 'SALES_CLOSER',
-      personaName: 'Chuyên Viên Chốt Sales & CSKH',
-      systemPrompt: 'Bạn là Chuyên gia đào tạo bán hàng và chốt sale thực chiến. Bạn cung cấp kịch bản xử lý mọi tình huống từ chối của khách hàng (về giá, đối thủ, thời gian suy nghĩ), khéo léo biến phản đối thành cơ hội chốt đơn thần tốc.',
-      createdAt: new Date(Date.now() - 86400000).toISOString(),
-      updatedAt: new Date(Date.now() - 86400000).toISOString(),
-      messages: [
-        {
-          id: 'msg-3',
-          role: 'user',
-          content: 'Cho tôi mẫu kịch bản telesales khi khách hàng phân vân về giá gói Enterprise.',
-          createdAt: new Date(Date.now() - 86400000).toISOString(),
-        },
-        {
-          id: 'msg-4',
-          role: 'assistant',
-          content: 'Dạ anh/chị, khi khách lăn tăn về giá gói Enterprise, hãy áp dụng kỹ thuật "Chuyển hóa chi phí thành lợi nhuận":\n\n"Em hoàn toàn hiểu chi phí ban đầu là điều anh/chị rất cân nhắc. Tuy nhiên với 50 tài khoản tự động hóa, mỗi tháng Topify giúp doanh nghiệp tiết kiệm ít nhất 2 nhân sự vận hành (~20 triệu/tháng) và tăng gấp 3 lượng khách chốt đơn. Như vậy gói này sẽ hoàn vốn ngay trong 2 tuần đầu tiên anh/chị nhé!"',
-          createdAt: new Date(Date.now() - 86400000 + 2000).toISOString(),
-          modelUsed: 'Topify AI Ultra',
-        },
-      ],
-    },
-  ];
 
   private generatedImages: GeneratedImageItem[] = [
     {
@@ -500,74 +428,6 @@ class TopifyAiStore {
 
   private activeModelId: string = process.env.NINE_ROUTER_MODEL?.trim() || 'mainTop';
 
-  private isInvalidOrRefusal(text: string): boolean {
-    if (!text || text.trim().length === 0) return true;
-    const lower = text.toLowerCase();
-    return (
-      lower.includes('is no longer available') ||
-      lower.includes('gemini 3.5 flash') ||
-      lower.includes('switch to gemini') ||
-      lower.includes('requested entity was not found') ||
-      lower.includes('usage_limit_exceeded') ||
-      lower.includes("i'm kiro") ||
-      lower.includes('i am kiro') ||
-      lower.includes('as an ai language model, i cannot')
-    );
-  }
-
-  private availableModels: AiModelItem[] = [
-    {
-      id: 'gpt-4o-mini',
-      name: 'GPT-4o Mini (Khuyên dùng)',
-      provider: 'OpenAI',
-      contextWindow: '128K Tokens',
-      latencyMs: 145,
-      creditsPer1kTokens: 1,
-      recommendedFor: 'Phản hồi siêu tốc, soạn thảo văn bản, tối ưu chi phí',
-      isDefault: true,
-    },
-    {
-      id: 'gpt-4o',
-      name: 'GPT-4o Omni Pro',
-      provider: 'OpenAI',
-      contextWindow: '128K Tokens',
-      latencyMs: 380,
-      creditsPer1kTokens: 5,
-      recommendedFor: 'Phân tích chiến lược phức tạp, giải quyết bài toán khó',
-      isDefault: false,
-    },
-    {
-      id: 'claude-3-5-sonnet',
-      name: 'Claude 3.5 Sonnet',
-      provider: 'Anthropic',
-      contextWindow: '200K Tokens',
-      latencyMs: 420,
-      creditsPer1kTokens: 6,
-      recommendedFor: 'Viết văn phong tự nhiên, cảm xúc, copywriting chuyên sâu',
-      isDefault: false,
-    },
-    {
-      id: 'gemini-1.5-pro',
-      name: 'Gemini 1.5 Pro',
-      provider: 'Google',
-      contextWindow: '1M Tokens',
-      latencyMs: 310,
-      creditsPer1kTokens: 4,
-      recommendedFor: 'Đọc tài liệu siêu dài, tóm tắt video và dữ liệu lớn',
-      isDefault: false,
-    },
-    {
-      id: 'deepseek-chat',
-      name: 'DeepSeek V3',
-      provider: 'DeepSeek',
-      contextWindow: '64K Tokens',
-      latencyMs: 220,
-      creditsPer1kTokens: 2,
-      recommendedFor: 'Logic suy luận, viết code & prompt automation',
-      isDefault: false,
-    },
-  ];
-
   public getAdminSettings(): AdminAiStudioSettings {
     return this.adminSettings;
   }
@@ -578,244 +438,6 @@ class TopifyAiStore {
       ...settings,
     };
     return this.adminSettings;
-  }
-
-  // ==========================================
-  // CHAT SESSIONS & PERSONAS (F156)
-  // ==========================================
-
-  public getPersonas(): AiPersonaItem[] {
-    return [...this.defaultPersonas, ...this.customPersonas];
-  }
-
-  public getPersonaById(id: string): AiPersonaItem | undefined {
-    return this.getPersonas().find((p) => p.id === id);
-  }
-
-  public createPersona(data: {
-    id?: string;
-    name: string;
-    emoji?: string;
-    description?: string;
-    systemPrompt: string;
-    welcomeMessage?: string;
-    createdBy?: string;
-  }): AiPersonaItem {
-    const id = data.id || `custom_${Date.now()}`;
-    const newPersona: AiPersonaItem = {
-      id,
-      name: data.name.trim(),
-      emoji: data.emoji?.trim() || '🤖',
-      description: data.description?.trim() || '',
-      systemPrompt: data.systemPrompt.trim(),
-      welcomeMessage: data.welcomeMessage?.trim() || `Xin chào! Tôi là ${data.name.trim()}. Tôi đã được nạp đầy đủ chỉ dẫn đào tạo và sẵn sàng hỗ trợ cho phiên làm việc của bạn!`,
-      isCustom: true,
-      createdAt: new Date().toISOString(),
-      createdBy: data.createdBy || 'Admin',
-    };
-    const existingIdx = this.customPersonas.findIndex((p) => p.id === id);
-    if (existingIdx >= 0) {
-      this.customPersonas[existingIdx] = newPersona;
-    } else {
-      this.customPersonas.push(newPersona);
-    }
-    return newPersona;
-  }
-
-  public updatePersona(id: string, data: Partial<AiPersonaItem>): AiPersonaItem | null {
-    const idx = this.customPersonas.findIndex((p) => p.id === id);
-    if (idx === -1) return null;
-    const current = this.customPersonas[idx];
-    const updated: AiPersonaItem = {
-      ...current,
-      name: data.name !== undefined ? data.name.trim() : current.name,
-      emoji: data.emoji !== undefined ? data.emoji.trim() : current.emoji,
-      description: data.description !== undefined ? data.description.trim() : current.description,
-      systemPrompt: data.systemPrompt !== undefined ? data.systemPrompt.trim() : current.systemPrompt,
-      welcomeMessage: data.welcomeMessage !== undefined ? data.welcomeMessage.trim() : current.welcomeMessage,
-    };
-    this.customPersonas[idx] = updated;
-    return updated;
-  }
-
-  public deletePersona(id: string): boolean {
-    const idx = this.customPersonas.findIndex((p) => p.id === id);
-    if (idx !== -1) {
-      this.customPersonas.splice(idx, 1);
-      return true;
-    }
-    return false;
-  }
-
-  public getSessions(): AiChatSession[] {
-    return this.sessions;
-  }
-
-  public getSessionById(id: string): AiChatSession | undefined {
-    return this.sessions.find((s) => s.id === id);
-  }
-
-  public createSession(title?: string, persona?: string, systemPrompt?: string): AiChatSession {
-    const chosenPersonaId = persona || 'MARKETING_STRATEGIST';
-    const personaItem = this.getPersonaById(chosenPersonaId);
-    const personaName = personaItem ? personaItem.name : chosenPersonaId;
-    const effectiveTitle = title?.trim() || `Phiên ${personaName}`;
-    const effectiveSystemPrompt = (systemPrompt && systemPrompt.trim()) ? systemPrompt.trim() : (personaItem?.systemPrompt || this.getPersonaSystemPrompt(chosenPersonaId));
-
-    const welcomeContent = personaItem?.welcomeMessage
-      ? personaItem.welcomeMessage
-      : `Xin chào! Tôi là ${personaName} trên Topify AI. Tôi đã được nạp chỉ dẫn đào tạo và sẵn sàng hỗ trợ cho phiên "${effectiveTitle}". Hãy đặt câu hỏi hoặc gửi yêu cầu cho tôi nhé!`;
-
-    const newSession: AiChatSession = {
-      id: `session-${Date.now()}`,
-      title: effectiveTitle,
-      persona: chosenPersonaId,
-      personaName,
-      systemPrompt: effectiveSystemPrompt,
-      messages: [
-        {
-          id: `msg-welcome-${Date.now()}`,
-          role: 'assistant',
-          content: welcomeContent,
-          createdAt: new Date().toISOString(),
-          modelUsed: this.activeModelId,
-        },
-      ],
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
-    };
-    this.sessions.unshift(newSession);
-    return newSession;
-  }
-
-  public async sendMessage(sessionId: string, userContent: string): Promise<AiChatMessage> {
-    const session = this.sessions.find((s) => s.id === sessionId);
-    if (!session) {
-      throw new Error(`Session ${sessionId} not found`);
-    }
-
-    const userMsg: AiChatMessage = {
-      id: `msg-u-${Date.now()}`,
-      role: 'user',
-      content: userContent,
-      createdAt: new Date().toISOString(),
-    };
-    session.messages.push(userMsg);
-    session.updatedAt = new Date().toISOString();
-
-    let assistantResponse = '';
-    let modelUsed = this.activeModelId;
-
-    const personaItem = this.getPersonaById(session.persona);
-    const personaName = session.personaName || personaItem?.name || session.persona;
-    const effectiveSystemPrompt = session.systemPrompt || personaItem?.systemPrompt || this.getPersonaSystemPrompt(session.persona);
-
-    // 1. Try AI Gateway if configured
-    if (isNineRouterConfigured()) {
-      try {
-        const client = getNineRouterClient();
-        if (client) {
-          const sysPrompt = `<role_definition>
-Bạn là ${personaName}, chuyên gia cố vấn AI trên nền tảng Topify AI Studio.
-Nhiệm vụ của bạn là phục vụ phiên làm việc: "${session.title}".
-</role_definition>
-
-<training_instructions>
-${effectiveSystemPrompt}
-</training_instructions>
-
-<interaction_guidelines>
-- Luôn giữ vai trò chuyên môn ${personaName}, trả lời sâu sát, thực chiến và hữu ích.
-- Khi người dùng gửi lời chào hỏi, hãy chào đón chuyên nghiệp và giới thiệu sẵn sàng hỗ trợ cho phiên "${session.title}".
-- Luôn trả lời bằng tiếng Việt chuẩn mực, mạch lạc, có cấu trúc rõ ràng.
-</interaction_guidelines>`;
-
-          const modelToUse = this.activeModelId || 'mainTop';
-          const MAX_RETRIES = 3;
-
-          for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
-            try {
-              const completion = await client.chat.completions.create({
-                model: modelToUse,
-                messages: [
-                  { role: 'system', content: sysPrompt },
-                  ...session.messages.map((m) => ({ role: m.role, content: m.content })),
-                ],
-                temperature: 0.7,
-              });
-              let raw = completion.choices?.[0]?.message?.content?.trim() || '';
-              if (raw && !this.isInvalidOrRefusal(raw)) {
-                if (raw.includes("I'm Kiro") || raw.includes("I am Kiro")) {
-                  raw = `Chào bạn! Tôi là ${personaName} trên Topify AI Studio.\n\nĐối với phiên làm việc "${session.title}", tôi đã sẵn sàng hỗ trợ bạn theo đúng định hướng chuyên môn:\n\n${this.generateHeuristicChatReply(session.persona, userContent, personaName)}`;
-                }
-                assistantResponse = raw;
-                modelUsed = 'Topify AI Ultra';
-                break;
-              } else {
-                console.warn(`[TopifyAI] Lần thử ${attempt}/${MAX_RETRIES} với combo "${modelToUse}" nhận nội dung không hợp lệ hoặc ngừng hỗ trợ, 9Router sẽ tự động Round-Robin sang model tiếp theo...`);
-              }
-            } catch (innerErr) {
-              console.warn(`[TopifyAI] Lần thử ${attempt}/${MAX_RETRIES} qua "${modelToUse}" thất bại, 9Router sẽ tự động Round-Robin sang model tiếp theo:`, innerErr);
-            }
-          }
-        }
-      } catch (e) {
-        console.warn('[TopifyAI] AI chat call failed, falling back to heuristic:', e);
-      }
-    }
-
-    // 2. Intelligent Heuristic Fallback
-    if (!assistantResponse) {
-      assistantResponse = this.generateHeuristicChatReply(session.persona, userContent, personaName);
-      modelUsed = 'Topify AI Engine';
-    }
-
-    const assistantMsg: AiChatMessage = {
-      id: `msg-a-${Date.now()}`,
-      role: 'assistant',
-      content: assistantResponse,
-      createdAt: new Date().toISOString(),
-      modelUsed,
-    };
-    session.messages.push(assistantMsg);
-
-    // Update title if it was first user message and title was still default
-    if (session.messages.length <= 3 && session.title.includes('mới')) {
-      session.title = userContent.slice(0, 40) + '...';
-    }
-
-    return assistantMsg;
-  }
-
-  public updateSession(sessionId: string, updates: { title?: string; persona?: string; systemPrompt?: string }): AiChatSession | null {
-    const session = this.sessions.find((s) => s.id === sessionId);
-    if (!session) return null;
-
-    if (updates.persona) {
-      session.persona = updates.persona;
-      const personaItem = this.getPersonaById(updates.persona);
-      session.personaName = personaItem ? personaItem.name : updates.persona;
-      if (!updates.systemPrompt) {
-        session.systemPrompt = personaItem?.systemPrompt || this.getPersonaSystemPrompt(updates.persona);
-      }
-    }
-    if (updates.title) {
-      session.title = updates.title.trim();
-    }
-    if (updates.systemPrompt) {
-      session.systemPrompt = updates.systemPrompt.trim();
-    }
-    session.updatedAt = new Date().toISOString();
-    return session;
-  }
-
-  public deleteSession(id: string): boolean {
-    const idx = this.sessions.findIndex((s) => s.id === id);
-    if (idx !== -1) {
-      this.sessions.splice(idx, 1);
-      return true;
-    }
-    return false;
   }
 
   // ==========================================
@@ -1396,92 +1018,6 @@ Trả về JSON thuần túy:
     return pkg;
   }
 
-  // ==========================================
-  // MODEL ROUTING & GATEWAY (F162)
-  // ==========================================
-
-  public getModels(): AiModelItem[] {
-    return this.availableModels.map((m) => ({
-      ...m,
-      isDefault: m.id === this.activeModelId,
-    }));
-  }
-
-  public setActiveModel(modelId: string): boolean {
-    const found = this.availableModels.find((m) => m.id === modelId);
-    if (found) {
-      this.activeModelId = modelId;
-      return true;
-    }
-    return false;
-  }
-
-  public getGatewayStatus(): AiGatewayStatus {
-    const isConfigured = isNineRouterConfigured();
-    return {
-      isConfigured,
-      gatewayUrl: 'Topify AI Cloud Engine',
-      activeModel: 'Topify AI Cloud v2.5',
-      latencyMs: isConfigured ? 145 : 18,
-      todayTokensUsed: 14250,
-      remainingCredits: 985750,
-      status: isConfigured ? 'ONLINE' : 'FALLBACK_HEURISTIC',
-    };
-  }
-
-  // ==========================================
-  // HELPER METHODS
-  // ==========================================
-
-  private getPersonaWelcomeMessage(persona: AiChatSession['persona']): string {
-    switch (persona) {
-      case 'MARKETING_STRATEGIST':
-        return 'Xin chào! Tôi là Trợ lý Chiến Lược Marketing Topify AI. Tôi có thể giúp bạn lập kế hoạch chiến dịch, phân bổ ngân sách và thiết kế phễu chuyển đổi đa kênh. Bạn đang quan tâm đến mục tiêu nào?';
-      case 'VIRAL_COPYWRITER':
-        return 'Chào bạn! Tôi là Chuyên gia Copywriting Viral. Hãy gửi cho tôi sản phẩm hoặc ý tưởng của bạn, tôi sẽ giúp bạn biến nó thành kịch bản triệu view và caption thôi miên khách hàng!';
-      case 'SALES_CLOSER':
-        return 'Chào bạn! Tôi là Trợ lý Chốt Sales & Xử Lý Từ Chối. Tôi sẽ cung cấp cho bạn những kịch bản telesales và tin nhắn chốt đơn tỷ lệ chuyển đổi cao nhất.';
-      case 'AUTO_TECH':
-        return 'Chào bạn! Tôi là Chuyên viên Kỹ thuật & Tự động hóa Topify. Tôi sẵn sàng hỗ trợ bạn thiết lập các kịch bản Trigger, Condition và kết nối Webhook mượt mà.';
-      default:
-        return 'Xin chào! Tôi là Topify AI Assistant. Tôi có thể hỗ trợ gì cho bạn hôm nay?';
-    }
-  }
-
-  private getPersonaSystemPrompt(persona: AiChatSession['persona']): string {
-    switch (persona) {
-      case 'MARKETING_STRATEGIST':
-        return 'Bạn là Giám đốc Marketing kỳ cựu với 15 năm kinh nghiệm. Trả lời sắc bén, thực chiến, tập trung vào ROI và chuyển đổi doanh thu cho doanh nghiệp Việt Nam.';
-      case 'VIRAL_COPYWRITER':
-        return 'Bạn là Bậc thầy sáng tạo nội dung mạng xã hội TikTok, Facebook, Shopee. Viết cuốn hút, sử dụng từ ngữ giàu hình ảnh, áp dụng các khung AIDA, PAS và tạo Hook mạnh mẽ.';
-      case 'SALES_CLOSER':
-        return 'Bạn là Chuyên gia đào tạo bán hàng hàng đầu. Đưa ra các câu trả lời trực diện, xử lý từ chối khéo léo, biến phản đối thành cơ hội chốt đơn tức thì.';
-      case 'AUTO_TECH':
-        return 'Bạn là Kỹ sư Tự động hóa hệ thống. Hướng dẫn logic, rành mạch, bảo mật và tối ưu hiệu suất luồng công việc.';
-      default:
-        return 'Bạn là Trợ lý AI toàn năng của nền tảng Topify. Luôn thân thiện, chuyên nghiệp và hữu ích.';
-    }
-  }
-
-  private generateHeuristicChatReply(persona: string, userContent: string, personaName?: string): string {
-    const lc = userContent.toLowerCase();
-    const displayName = personaName || this.getPersonaById(persona)?.name || 'Trợ lý Topify AI';
-
-    if (lc.includes('giá') || lc.includes('chi phí') || lc.includes('bao nhiêu')) {
-      return 'Về bảng giá dịch vụ Topify:\n- **Gói Basic:** $19/tháng (Thích hợp cá nhân, nuôi 5 tài khoản)\n- **Gói Pro Agency:** $49/tháng (Phổ biến nhất, 25 tài khoản, full AI & Automation)\n- **Gói Enterprise:** $99/tháng (Không giới hạn tính năng, hỗ trợ kỹ thuật riêng 24/7)\n\nĐặc biệt khi giới thiệu bạn bè, bạn nhận ngay 15% - 25% hoa hồng trọn đời vào Ví Topify!';
-    }
-
-    if (lc.includes('kịch bản') || lc.includes('video') || lc.includes('tiktok') || lc.includes('reels')) {
-      return `Dưới đây là gợi ý kịch bản viral 30s cho ý tưởng "${userContent.slice(0, 30)}":\n\n1. **Hook (0-3s):** "Nếu bạn đang làm việc này mỗi ngày, hãy dừng lại ngay trước khi quá muộn!"\n2. **Nội dung (3-20s):** Chia sẻ giải pháp nhanh gọn bằng công nghệ tự động hóa, minh họa kết quả cụ thể.\n3. **Kêu gọi hành động (20-30s):** "Nhấn theo dõi kênh và bình luận bên dưới để nhận tài liệu miễn phí!"`;
-    }
-
-    if (lc.includes('tự động') || lc.includes('automation') || lc.includes('bot')) {
-      return 'Topify Automation (M11) hỗ trợ bạn:\n- Tự động trả lời comment & tin nhắn theo từ khóa\n- Tự động phân loại và gắn thẻ tag CRM cho khách VIP\n- Tự động tạo công việc khẩn cấp cho nhân viên ca trực\n\nBạn có thể vào tab "Tự động hóa" trên thanh menu để áp dụng ngay 5 mẫu kịch bản 1-click có sẵn!';
-    }
-
-    return `Cảm ơn bạn đã đặt câu hỏi! Với tư cách là ${displayName}, tôi luôn sẵn sàng hỗ trợ bạn:\n\n1. **Tính nhất quán:** Duy trì đăng tải nội dung đều đặn mỗi ngày.\n2. **Tối ưu tốc độ phản hồi:** Đừng để khách chờ quá 5 phút, hãy bật Topify Inbox Auto-Reply.\n3. **Kiểm tra số liệu:** Thường xuyên theo dõi Báo cáo & Phân tích để tối ưu ngân sách.\n\nBạn có muốn tôi hỗ trợ viết chi tiết hơn về phần nào không?`;
-  }
 }
 
-// Singleton Export
 export const topifyAiStore = new TopifyAiStore();

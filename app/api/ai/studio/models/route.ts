@@ -1,43 +1,26 @@
-import { NextRequest, NextResponse } from 'next/server';
-import { topifyAiStore } from '@/lib/ai/topify-ai-engine';
+import { DEFAULT_MODEL, getNineRouterClient } from '@/lib/ai/9router';
+import { studioAccess, studioError } from '@/lib/ai/studio-auth';
 
 export async function GET() {
   try {
-    const models = topifyAiStore.getModels();
-    const gateway = topifyAiStore.getGatewayStatus();
-    return NextResponse.json({ models, gateway });
-  } catch (error: any) {
-    return NextResponse.json({ error: error.message || 'Failed to fetch models' }, { status: 500 });
-  }
+    await studioAccess();
+    const start = Date.now();
+    const client = getNineRouterClient(10000);
+    const list = client ? await client.models.list().catch(() => null) : null;
+    const online = list?.data?.some(item => item.id === DEFAULT_MODEL) ?? false;
+    const gateway = {
+      activeModel: DEFAULT_MODEL, isConfigured: !!client, status: online ? 'ONLINE' : 'OFFLINE',
+      latencyMs: list ? Date.now() - start : null,
+    };
+    return Response.json({ success: online, gateway, latencyMs: gateway.latencyMs,
+      models: online ? [{ id: DEFAULT_MODEL, name: DEFAULT_MODEL, isDefault: true }] : [] });
+  } catch (e) { return studioError(e); }
 }
 
-export async function POST(req: NextRequest) {
-  try {
-    const body = await req.json();
-    const { action, modelId } = body;
-
-    if (action === 'switch_model') {
-      if (!modelId) {
-        return NextResponse.json({ error: 'modelId is required' }, { status: 400 });
-      }
-      const success = topifyAiStore.setActiveModel(modelId);
-      const models = topifyAiStore.getModels();
-      const gateway = topifyAiStore.getGatewayStatus();
-      return NextResponse.json({ success, models, gateway });
-    }
-
-    if (action === 'ping_gateway') {
-      const start = Date.now();
-      // Test ping simulation
-      await new Promise((r) => setTimeout(r, 45));
-      const latencyMs = Date.now() - start;
-      const gateway = topifyAiStore.getGatewayStatus();
-      gateway.latencyMs = latencyMs;
-      return NextResponse.json({ success: true, latencyMs, gateway });
-    }
-
-    return NextResponse.json({ error: 'Invalid action' }, { status: 400 });
-  } catch (error: any) {
-    return NextResponse.json({ error: error.message || 'Failed to update model settings' }, { status: 500 });
+export async function POST(req: Request) {
+  const body = await req.json().catch(() => null);
+  if (body?.action !== 'ping_gateway') {
+    return Response.json({ error: 'Model được quản lý tại máy chủ.' }, { status: 400 });
   }
+  return GET();
 }

@@ -9,6 +9,13 @@ import {
   calculateBilling,
 } from '@/app/api/automation/facebook-posts/route';
 
+vi.mock('@/lib/facebook-scraper', () => ({
+  scrapeFacebookPostsUnified: vi.fn().mockResolvedValue({
+    pageName: 'Test page', source: 'fixture',
+    posts: [{ url: 'https://www.facebook.com/test/posts/123', content: 'An Thới', likesCount: 3, commentsCount: 1 }],
+  }),
+}));
+
 // Mock auth
 vi.mock('@/lib/auth', () => ({
   auth: vi.fn().mockResolvedValue({
@@ -106,6 +113,15 @@ describe('Facebook Automation: Scan Latest Posts & Auto Like (50đ) / Comment (7
       pending: 0,
       withdrawn: 0,
     };
+  });
+
+  it('does not charge the planned cost when all AI comments were skipped', async () => {
+    mockTasks.push({ id: 'skipped', config: { billing: { executedCost: 0, totalCost: 700 } } });
+    const req = new NextRequest('http://localhost/api/automation/facebook-posts', {
+      method: 'POST', body: JSON.stringify({ action: 'pay', taskId: 'skipped', amount: 700 }),
+    });
+    expect((await POST(req)).status).toBe(400);
+    expect(mockTransactions).toHaveLength(0);
   });
 
   describe('Pricing calculation logic', () => {

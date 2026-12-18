@@ -1,24 +1,21 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { topifyAiStore } from '@/lib/ai/topify-ai-engine';
 
+import { studioAccess, studioError } from '@/lib/ai/studio-auth';
+
 export async function GET() {
   try {
+    await studioAccess();
     const settings = topifyAiStore.getAdminSettings();
     return NextResponse.json({ settings });
-  } catch (error: any) {
-    return NextResponse.json({ error: error.message || 'Failed to fetch settings' }, { status: 500 });
-  }
+  } catch (e) { return studioError(e); }
 }
 
 export async function POST(req: NextRequest) {
   try {
-    const body = await req.json();
-    const { settings, adminKey } = body;
-
-    const validKeys = [process.env.ADMIN_KEY || 'topify-admin', 'topify-admin', 'admin', 'topify-studio-2026'];
-    if (adminKey && !validKeys.includes(adminKey)) {
-      return NextResponse.json({ error: 'Mã bảo mật Admin không chính xác!' }, { status: 403 });
-    }
+    const { admin } = await studioAccess();
+    if (!admin) return NextResponse.json({ error: 'Cần quyền quản trị.' }, { status: 403 });
+    const { settings } = await req.json();
 
     if (!settings || typeof settings !== 'object') {
       return NextResponse.json({ error: 'Settings object is required' }, { status: 400 });
@@ -26,7 +23,5 @@ export async function POST(req: NextRequest) {
 
     const updated = topifyAiStore.updateAdminSettings(settings);
     return NextResponse.json({ success: true, settings: updated });
-  } catch (error: any) {
-    return NextResponse.json({ error: error.message || 'Failed to update settings' }, { status: 500 });
-  }
+  } catch (e) { return studioError(e); }
 }

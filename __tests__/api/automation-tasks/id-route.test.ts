@@ -5,9 +5,12 @@ import { prisma } from '@/lib/db';
 import { auth } from '@/lib/auth';
 import { describe, expect, it, vi, beforeEach } from 'vitest';
 
+vi.mock('@/lib/audit-log', () => ({ recordAuditLog: vi.fn() }));
+
 vi.mock('@/lib/db', () => {
   const mockPrisma = {
     automationTask: {
+      findFirst: vi.fn().mockResolvedValue({ id: 't1', workspaceId: 'w1' }),
       delete: vi.fn(),
       update: vi.fn(),
     },
@@ -40,7 +43,7 @@ describe('/api/automation-tasks/[id] API', () => {
     });
 
     it('should delete task successfully', async () => {
-      vi.mocked(auth).mockResolvedValue({ user: { id: 'u1' } } as any);
+      vi.mocked(auth).mockResolvedValue({ user: { id: 'u1', workspaceId: 'w1' } } as any);
       vi.mocked(prisma.automationTask.delete).mockResolvedValue({} as any);
       
       const req = createRequest('DELETE', 'http://localhost/api/automation-tasks/1');
@@ -53,7 +56,7 @@ describe('/api/automation-tasks/[id] API', () => {
     });
 
     it('should return 500 on db error', async () => {
-      vi.mocked(auth).mockResolvedValue({ user: { id: 'u1' } } as any);
+      vi.mocked(auth).mockResolvedValue({ user: { id: 'u1', workspaceId: 'w1' } } as any);
       vi.mocked(prisma.automationTask.delete).mockRejectedValue(new Error('err'));
       
       const req = createRequest('DELETE', 'http://localhost/api/automation-tasks/1');
@@ -71,7 +74,7 @@ describe('/api/automation-tasks/[id] API', () => {
     });
 
     it('should update task successfully', async () => {
-      vi.mocked(auth).mockResolvedValue({ user: { id: 'u1' } } as any);
+      vi.mocked(auth).mockResolvedValue({ user: { id: 'u1', workspaceId: 'w1' } } as any);
       const updatedTask = { id: 't1', name: 'N' };
       vi.mocked(prisma.automationTask.update).mockResolvedValue(updatedTask as any);
       
@@ -93,7 +96,7 @@ describe('/api/automation-tasks/[id] API', () => {
     });
 
     it('should return 500 on db error', async () => {
-      vi.mocked(auth).mockResolvedValue({ user: { id: 'u1' } } as any);
+      vi.mocked(auth).mockResolvedValue({ user: { id: 'u1', workspaceId: 'w1' } } as any);
       vi.mocked(prisma.automationTask.update).mockRejectedValue(new Error('err'));
       
       const req = createRequest('PUT', 'http://localhost/api/automation-tasks/1', {});

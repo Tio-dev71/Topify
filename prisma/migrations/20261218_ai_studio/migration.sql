@@ -1,0 +1,12 @@
+CREATE TABLE IF NOT EXISTS "AiStudioState" (
+  "id" TEXT NOT NULL PRIMARY KEY,
+  "workspaceId" TEXT NOT NULL REFERENCES "Workspace"("id") ON DELETE CASCADE ON UPDATE CASCADE,
+  "userId" TEXT NOT NULL REFERENCES "User"("id") ON DELETE CASCADE ON UPDATE CASCADE,
+  "kind" TEXT NOT NULL,
+  "data" JSONB NOT NULL,
+  "revision" INTEGER NOT NULL DEFAULT 0,
+  "updatedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+ALTER TABLE "AiStudioState" ENABLE ROW LEVEL SECURITY;
+CREATE INDEX IF NOT EXISTS "AiStudioState_workspaceId_userId_kind_updatedAt_idx"
+  ON "AiStudioState"("workspaceId","userId","kind","updatedAt");

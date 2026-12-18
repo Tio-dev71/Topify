@@ -165,7 +165,7 @@ export function FacebookPostAutomationTab() {
   const [formLikesPerPost, setFormLikesPerPost] = useState(1);
   const [formCommentsPerPost, setFormCommentsPerPost] = useState(1);
   const [formCommentsStr, setFormCommentsStr] = useState(
-    'Bài viết rất hay và ý nghĩa!\nThông tin cực kỳ kịp thời và chính xác\nNội dung bổ ích quá, hóng các bài tiếp theo ạ\nChuẩn luôn ad ơi, thả tim cho bài viết\nCảm ơn page đã chia sẻ!'
+    ''
   );
   const [savingSchedule, setSavingSchedule] = useState(false);
 
@@ -577,7 +577,7 @@ export function FacebookPostAutomationTab() {
         posts: [targetPost],
         likesPerPost: sched.likesPerPost,
         commentsPerPost: sched.commentsPerPost,
-        comments: sched.comments,
+        comments: sched.useAiComment ? [] : sched.comments,
         useAiComment: sched.useAiComment,
         accountIds: selectedAccs.map(a => a.id),
         delaySeconds: 5,
@@ -627,7 +627,7 @@ export function FacebookPostAutomationTab() {
             buffActionType: 'BOTH',
             likesPerPost: sched.likesPerPost,
             commentsPerPost: sched.commentsPerPost,
-            comments: sched.comments,
+            comments: sched.useAiComment ? [] : sched.comments,
             useAiComment: sched.useAiComment,
             delaySeconds: 5,
             concurrency: sched.concurrency,
@@ -650,7 +650,7 @@ export function FacebookPostAutomationTab() {
         // Mô phỏng 5 giây nếu chạy trên Web Dashboard
         await new Promise(r => setTimeout(r, 5000));
         finalLikes = selectedAccs.length * sched.likesPerPost;
-        finalComments = selectedAccs.length * sched.commentsPerPost;
+        finalComments = sched.useAiComment ? 0 : selectedAccs.length * sched.commentsPerPost;
         await api.post('/automation/facebook-posts', {
           action: 'update_progress',
           taskId: newTask.id,
@@ -713,7 +713,7 @@ export function FacebookPostAutomationTab() {
     setFormLikesPerPost(1);
     setFormCommentsPerPost(1);
     setFormCommentsStr(
-      'Bài viết rất hay và ý nghĩa!\nThông tin cực kỳ kịp thời và chính xác\nNội dung bổ ích quá, hóng các bài tiếp theo ạ\nChuẩn luôn ad ơi, thả tim cho bài viết\nCảm ơn page đã chia sẻ!'
+      ''
     );
     setIsScheduleModalOpen(true);
   };
@@ -732,7 +732,7 @@ export function FacebookPostAutomationTab() {
     setFormCommentsStr(
       Array.isArray(sched.comments) && sched.comments.length > 0
         ? sched.comments.join('\n')
-        : 'Bài viết rất hay và ý nghĩa!\nThông tin cực kỳ kịp thời và chính xác\nCảm ơn page đã chia sẻ!'
+        : ''
     );
     setIsScheduleModalOpen(true);
   };
@@ -745,7 +745,11 @@ export function FacebookPostAutomationTab() {
 
     setSavingSchedule(true);
     try {
-      const commentsList = formCommentsStr.split('\n').map(c => c.trim()).filter(Boolean);
+      if (!formUseAiComment && formCommentsPerPost > 0 && !formCommentsStr.trim()) {
+        toast.error('Hãy nhập ít nhất một bình luận mẫu.');
+        return;
+      }
+      const commentsList = formUseAiComment ? [] : formCommentsStr.split('\n').map(c => c.trim()).filter(Boolean);
       const res = await api.post('/automation/facebook-posts', {
         action: 'save_schedule',
         id: editingSchedule?.id,
@@ -928,8 +932,12 @@ export function FacebookPostAutomationTab() {
       return;
     }
 
+    if (!useAiComment && commentsPerPost > 0 && !commentsStr.trim()) {
+      toast.error('Hãy nhập ít nhất một bình luận mẫu.');
+      return;
+    }
     const postsToRun = scannedPosts.filter(p => selectedPostIds.has(p.id));
-    const commentsList = commentsStr.split('\n').map(c => c.trim()).filter(Boolean);
+    const commentsList = useAiComment ? [] : commentsStr.split('\n').map(c => c.trim()).filter(Boolean);
 
     try {
       const res = await api.post('/automation/facebook-posts', {
@@ -1053,7 +1061,7 @@ export function FacebookPostAutomationTab() {
   const handlePayTask = async (task: TaskItem) => {
     const cfg = task.config || {};
     const billing = cfg.billing || {};
-    const amount = billing.executedCost || billing.totalCost || 0;
+    const amount = billing.executedCost ?? 0;
 
     if (amount <= 0) {
       toast.info('Tác vụ này không có phí cần thanh toán.');
@@ -1749,13 +1757,13 @@ export function FacebookPostAutomationTab() {
                         className="rounded text-purple-600 focus:ring-purple-500 h-4 w-4"
                       />
                     </div>
-                    <textarea
+                    {useAiComment ? <p className="text-xs text-gray-500">Thiếu ngữ cảnh hoặc AI gặp lỗi thì bỏ qua, không đăng câu mẫu.</p> : <textarea
                       rows={3}
                       value={commentsStr}
                       onChange={e => setCommentsStr(e.target.value)}
                       placeholder="Nội dung bình luận mẫu (mỗi dòng 1 câu)..."
                       className="w-full px-3 py-2 bg-gray-50 border border-gray-200 rounded-xl text-xs text-gray-700 font-mono focus:bg-white focus:outline-none focus:ring-2 focus:ring-purple-500"
-                    />
+                    />}
                   </div>
 
                   <div className="pt-2">
@@ -2085,10 +2093,9 @@ export function FacebookPostAutomationTab() {
                 </label>
               </div>
 
-              {/* Backup comments */}
-              <div>
+              {formUseAiComment ? <p className="text-xs text-gray-500">Thiếu ngữ cảnh hoặc AI gặp lỗi thì bỏ qua, không đăng câu mẫu.</p> : <div>
                 <label className="text-xs font-semibold text-gray-700 block mb-1">
-                  Mẫu bình luận dự phòng (mỗi dòng 1 câu):
+                  Bình luận mẫu (mỗi dòng một câu)
                 </label>
                 <textarea
                   rows={3}
@@ -2096,7 +2103,7 @@ export function FacebookPostAutomationTab() {
                   onChange={e => setFormCommentsStr(e.target.value)}
                   className="w-full px-3 py-2 bg-gray-50 border border-gray-200 rounded-xl text-xs text-gray-700 font-mono focus:bg-white focus:outline-none focus:ring-2 focus:ring-purple-500"
                 />
-              </div>
+              </div>}
             </div>
 
             <div className="flex justify-end gap-2 pt-3 border-t border-gray-100">

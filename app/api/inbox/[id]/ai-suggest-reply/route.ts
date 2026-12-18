@@ -20,7 +20,7 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
       where: { id, workspaceId },
       include: {
         messages: {
-          orderBy: { createdAt: 'asc' },
+          orderBy: { createdAt: 'desc' },
           take: 12,
         },
       },
@@ -30,7 +30,7 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
       return NextResponse.json({ error: 'Hội thoại không tồn tại' }, { status: 404 });
     }
 
-    const history = conversation.messages.map((m) => ({
+    const history = conversation.messages.reverse().map((m) => ({
       role: (m.direction === 'INBOUND' ? 'customer' : 'agent') as 'customer' | 'agent',
       content: m.content || '',
     }));

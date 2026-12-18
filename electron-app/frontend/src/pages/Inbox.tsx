@@ -402,6 +402,7 @@ export default function Inbox() {
 
   // AI Suggested Replies (F087)
   const triggerAiSuggestedReplies = async (id: string) => {
+    setSuggestedReplies([]);
     setLoadingSuggestions(true);
     try {
       const res = await api.post(`/inbox/${id}/ai-suggest-reply`);

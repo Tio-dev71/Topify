@@ -1,4 +1,5 @@
-import { useState, useEffect } from 'react';
+import { readChatStream } from '../lib/chat-stream';
+import { useState, useEffect, useRef } from 'react';
 import {
   Sparkles,
   Bot,
@@ -188,9 +189,18 @@ export default function TopifyAI() {
   // ==========================================
   // TAB 1: CHAT ASSISTANT STATE (F156)
   // ==========================================
+  const pending = useRef<AbortController | null>(null);
+  const [sending, setSending] = useState(false);
+  const [initializing, setInitializing] = useState(true);
+  const scrollArea = useRef<HTMLDivElement>(null);
+  useEffect(() => () => pending.current?.abort(), []);
   const [sessions, setSessions] = useState<any[]>([]);
   const [currentSessionId, setCurrentSessionId] = useState<string>('');
   const [chatMessages, setChatMessages] = useState<any[]>([]);
+  useEffect(() => {
+    const area = scrollArea.current;
+    if (area && sending) area.scrollTop = area.scrollHeight;
+  }, [chatMessages, sending]);
   const [inputMessage, setInputMessage] = useState('');
   const [personas, setPersonas] = useState<PersonaItem[]>(DEFAULT_PERSONAS);
   const [selectedPersona, setSelectedPersona] = useState<string>('MARKETING_STRATEGIST');
@@ -266,14 +276,13 @@ export default function TopifyAI() {
   const [repurposePackages, setRepurposePackages] = useState<any[]>([]);
   const [activeRepurpose, setActiveRepurpose] = useState<any>(null);
 
-  const [aiModels, setAiModels] = useState<any[]>([]);
   const [gatewayStatus, setGatewayStatus] = useState<any>(null);
 
   // ==========================================
   // INITIAL FETCH
   // ==========================================
   useEffect(() => {
-    fetchChatSessions();
+    fetchChatSessions().finally(() => setInitializing(false));
     fetchStudioSettings();
     fetchVoices();
     fetchRepurposed();
@@ -318,27 +327,15 @@ export default function TopifyAI() {
         }
       }
       if (res.data?.personas && res.data.personas.length > 0) {
-        // Merge with any custom personas saved in localStorage
-        const localCustom = localStorage.getItem('topify_custom_personas');
-        let parsedLocal: PersonaItem[] = [];
-        try {
-          parsedLocal = localCustom ? JSON.parse(localCustom) : [];
-        } catch (e) {
-          parsedLocal = [];
-        }
-        const mergedMap = new Map<string, PersonaItem>();
-        res.data.personas.forEach((p: PersonaItem) => mergedMap.set(p.id, p));
-        parsedLocal.forEach((p: PersonaItem) => {
-          if (!mergedMap.has(p.id)) mergedMap.set(p.id, p);
-        });
-        setPersonas(Array.from(mergedMap.values()));
+        setPersonas(res.data.personas);
       }
-    } catch (e) {
-      console.error(e);
+    } catch {
+      toast.error('Không thể tải lịch sử trò chuyện.');
     }
   };
 
   const handleSelectSession = (session: any) => {
+    if (pending.current) return;
     setCurrentSessionId(session.id);
     setChatMessages(session.messages || []);
     if (session.persona) {
@@ -521,8 +518,7 @@ export default function TopifyAI() {
   const handleSaveAdminStudioSettings = async (updated: AdminAiStudioSettings) => {
     try {
       setLoading(true);
-      const adminKey = localStorage.getItem('topify_ai_admin_key_val') || 'topify-admin';
-      const res = await api.post('/ai/studio/settings', { settings: updated, adminKey });
+      const res = await api.post('/ai/studio/settings', { settings: updated });
       if (res.data?.settings) {
         setAdminSettings(res.data.settings);
         toast.success('Đã lưu cấu hình Prompt & Chủ đề hệ thống thành công!');
@@ -584,8 +580,6 @@ export default function TopifyAI() {
       });
       if (res.data?.personas) {
         setPersonas(res.data.personas);
-        const customOnly = res.data.personas.filter((p: any) => p.isCustom);
-        localStorage.setItem('topify_custom_personas', JSON.stringify(customOnly));
       }
       toast.success(isEditing ? `Đã cập nhật vai trò "${newPersonaName}" thành công!` : `Đã thêm vai trò trợ lý "${newPersonaName}" thành công!`);
       handleCancelEditPersona();
@@ -608,8 +602,6 @@ export default function TopifyAI() {
       });
       if (res.data?.personas) {
         setPersonas(res.data.personas);
-        const customOnly = res.data.personas.filter((p: any) => p.isCustom);
-        localStorage.setItem('topify_custom_personas', JSON.stringify(customOnly));
         if (selectedPersona === personaId) {
           setSelectedPersona('MARKETING_STRATEGIST');
         }
@@ -622,6 +614,7 @@ export default function TopifyAI() {
 
   const handleDeleteSession = async (id: string, e: React.MouseEvent) => {
     e.stopPropagation();
+    if (pending.current) return;
     try {
       await api.delete(`/ai/studio/chat?sessionId=${id}`);
       const filtered = sessions.filter((s) => s.id !== id);
@@ -645,34 +638,44 @@ export default function TopifyAI() {
       toast.error(`Tài khoản vai trò ${roleDisplayName} chưa được cấp quyền gửi yêu cầu AI theo Ma Trận Phân Quyền RBAC.`);
       return;
     }
-    if (!inputMessage.trim() || !currentSessionId) return;
-    const userText = inputMessage;
-    setInputMessage('');
-
-    // Optimistic user message
-    const tempUserMsg = {
-      id: `temp-${Date.now()}`,
-      role: 'user',
-      content: userText,
-      createdAt: new Date().toISOString(),
-    };
-    setChatMessages((prev) => [...prev, tempUserMsg]);
-
+    const userText = inputMessage.trim();
+    if (!userText || initializing || loading || pending.current) return;
+    const controller = new AbortController();
+    pending.current = controller;
+    setSending(true);
+    let active = currentSession;
     try {
-      setLoading(true);
-      const res = await api.post('/ai/studio/chat', {
-        action: 'send_message',
-        sessionId: currentSessionId,
-        message: userText,
-      });
-      if (res.data?.reply) {
-        setChatMessages((prev) => [...prev, res.data.reply]);
-        fetchChatSessions();
+      if (!active) {
+        const created = await api.post('/ai/studio/chat', {
+          action: 'create_session', persona: selectedPersona, title: userText.slice(0, 60),
+        }, { signal: controller.signal });
+        active = created.data.session;
+        setCurrentSessionId(active.id);
+        setSessions(prev => [active, ...prev]);
       }
+      setInputMessage('');
+      const messages = [...active.messages, { id: 'draft', role: 'user', content: userText }];
+      setChatMessages(messages);
+      const res = await api.post('/ai/studio/chat', {
+        action: 'send_message', sessionId: active.id, message: userText, stream: true,
+      }, { adapter: 'fetch', responseType: 'stream', signal: controller.signal, timeout: 60000 });
+      let content = '';
+      const saved = await readChatStream(res.data, delta => {
+        content += delta;
+        setChatMessages([...messages, { id: 'stream', role: 'assistant', content }]);
+      });
+      setSessions(prev => [saved, ...prev.filter(s => s.id !== saved.id)]);
+      setChatMessages(saved.messages);
     } catch (e: any) {
-      toast.error('Gửi tin nhắn thất bại');
+      setChatMessages(active?.messages || []);
+      setInputMessage(userText);
+      if (!controller.signal.aborted) {
+        toast.error(e.response?.status === 403 ? 'Bạn chưa có quyền sử dụng AI.' :
+          'Chưa nhận được câu trả lời. Đã giữ lại nội dung để bạn thử lại.');
+      }
     } finally {
-      setLoading(false);
+      pending.current = null;
+      setSending(false);
     }
   };
 
@@ -823,40 +826,9 @@ export default function TopifyAI() {
   const fetchModels = async () => {
     try {
       const res = await api.get('/ai/studio/models');
-      if (res.data?.models) setAiModels(res.data.models);
       if (res.data?.gateway) setGatewayStatus(res.data.gateway);
     } catch (e) {
       console.error(e);
-    }
-  };
-
-  const handleSwitchModel = async (modelId: string) => {
-    try {
-      const res = await api.post('/ai/studio/models', {
-        action: 'switch_model',
-        modelId,
-      });
-      if (res.data?.success) {
-        setAiModels(res.data.models);
-        setGatewayStatus(res.data.gateway);
-        toast.success(`Đã chuyển sang mô hình AI: ${modelId}`);
-      }
-    } catch (e) {
-      toast.error('Không thể chuyển đổi model');
-    }
-  };
-
-  const handlePingGateway = async () => {
-    try {
-      const res = await api.post('/ai/studio/models', {
-        action: 'ping_gateway',
-      });
-      if (res.data?.success) {
-        setGatewayStatus(res.data.gateway);
-        toast.success(`Đo độ trễ thành công: ${res.data.latencyMs}ms!`);
-      }
-    } catch (e) {
-      toast.error('Không thể kiểm tra kết nối');
     }
   };
 
@@ -873,7 +845,7 @@ export default function TopifyAI() {
               <h1 className="text-2xl font-bold text-gray-900 flex items-center gap-2">
                 Topify AI Studio
                 <span className="text-xs px-2.5 py-0.5 rounded-full bg-blue-50 text-blue-700 border border-blue-200 font-semibold">
-                  Topify AI Cloud v2.5
+                  9router
                 </span>
               </h1>
               <p className="text-sm text-gray-500 mt-0.5">
@@ -891,9 +863,9 @@ export default function TopifyAI() {
               <span className="text-gray-800 font-medium">{gatewayStatus.activeModel}</span>
             </div>
             <div className="h-3 w-[1px] bg-gray-200" />
-            <span className="text-gray-500">{gatewayStatus.latencyMs}ms</span>
+            <span className="text-gray-500">{gatewayStatus.latencyMs != null ? gatewayStatus.latencyMs + ' ms' : '—'}</span>
             <div className="h-3 w-[1px] bg-gray-200" />
-            <span className="text-blue-600 font-medium">{gatewayStatus.status === 'ONLINE' ? 'AI Sẵn Sàng' : 'AI Offline'}</span>
+            <button onClick={fetchModels} title="Kiểm tra lại kết nối 9router" className="text-blue-600 font-medium">{gatewayStatus.status === 'ONLINE' ? 'Đã kết nối' : 'Chưa kết nối'}</button>
           </div>
         )}
       </div>
@@ -1027,7 +999,7 @@ export default function TopifyAI() {
                 </h3>
                 <button
                   onClick={handleOpenCreateSessionModal}
-                  disabled={loading || !hasAiAccess}
+                  disabled={loading || sending || initializing || !hasAiAccess}
                   className={`px-3 py-1.5 rounded-xl transition-all shadow-xs flex items-center gap-1.5 text-xs font-semibold whitespace-nowrap shrink-0 ${
                     hasAiAccess
                       ? 'bg-blue-600 hover:bg-blue-700 text-white active:scale-95 cursor-pointer'
@@ -1058,6 +1030,7 @@ export default function TopifyAI() {
                   )}
                 </div>
                 <select
+                  disabled={sending || initializing}
                   value={selectedPersona}
                   onChange={(e: any) => handleSelectPersonaQuick(e.target.value)}
                   className="w-full bg-white border border-gray-200 rounded-xl px-3 py-2 text-xs text-gray-900 focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 font-medium cursor-pointer shadow-2xs"
@@ -1097,6 +1070,7 @@ export default function TopifyAI() {
                         </div>
                       </div>
                       <button
+                        disabled={sending}
                         onClick={(e) => handleDeleteSession(sess.id, e)}
                         className="opacity-0 group-hover:opacity-100 p-1.5 rounded-lg hover:bg-red-50 text-red-500 transition-all shrink-0"
                         title="Xóa phiên"
@@ -1142,6 +1116,7 @@ export default function TopifyAI() {
                     </span>
                     <button
                       type="button"
+                      disabled={sending || !currentSessionId}
                       onClick={() => setShowChangePersonaModal(true)}
                       className="text-[10px] text-blue-600 hover:text-blue-700 font-medium hover:underline shrink-0 flex items-center gap-0.5 cursor-pointer bg-blue-50 hover:bg-blue-100/70 px-1.5 py-0.5 rounded-md border border-blue-200/60 transition-colors"
                       title="Chuyển đổi vai trò trợ lý cho phiên trò chuyện này"
@@ -1171,7 +1146,7 @@ export default function TopifyAI() {
                 )}
                 <button
                   onClick={handleOpenCreateSessionModal}
-                  disabled={!hasAiAccess}
+                  disabled={!hasAiAccess || sending || initializing}
                   className={`px-3 py-1.5 text-xs rounded-xl flex items-center gap-1.5 shadow-2xs transition-colors font-semibold ${
                     hasAiAccess
                       ? 'bg-blue-600 hover:bg-blue-700 text-white cursor-pointer'
@@ -1186,7 +1161,7 @@ export default function TopifyAI() {
             </div>
 
             {/* Messages Scroll Area */}
-            <div className="flex-1 p-4 overflow-y-auto space-y-4">
+            <div ref={scrollArea} className="flex-1 p-4 overflow-y-auto space-y-4">
               {chatMessages.length === 0 ? (
                 <div className="h-full flex flex-col items-center justify-center text-center p-6 text-gray-400">
                   <div className="w-14 h-14 rounded-2xl bg-blue-50 flex items-center justify-center mb-3 text-blue-600">
@@ -1238,7 +1213,7 @@ export default function TopifyAI() {
                         <div className="whitespace-pre-wrap">{msg.content}</div>
                         {!isUser && (
                           <div className="mt-2 pt-2 border-t border-gray-200 flex items-center justify-between text-[10px] text-gray-500">
-                            <span>{msg.modelUsed || 'Topify AI'}</span>
+                            <span>{msg.modelUsed || 'Topify AI'}{msg.tokens != null && ' · ' + msg.tokens + ' token'}{msg.latencyMs != null && ' · ' + msg.latencyMs + ' ms'}</span>
                             <button
                               onClick={() => handleCopy(msg.content, msg.id)}
                               className="flex items-center gap-1 hover:text-gray-900"
@@ -1253,7 +1228,7 @@ export default function TopifyAI() {
                   );
                 })
               )}
-              {loading && (
+              {sending && chatMessages.at(-1)?.id !== 'stream' && (
                 <div className="flex items-center gap-3 text-gray-500 text-xs pl-2">
                   <div className="w-2 h-2 rounded-full bg-blue-600 animate-ping" />
                   <span>Topify AI đang suy nghĩ và phản hồi...</span>
@@ -1266,10 +1241,11 @@ export default function TopifyAI() {
               <div className="flex gap-2">
                 <input
                   type="text"
-                  disabled={!hasAiAccess}
+                  disabled={!hasAiAccess || sending || initializing}
+                  maxLength={8000}
                   value={inputMessage}
                   onChange={(e) => setInputMessage(e.target.value)}
-                  onKeyDown={(e) => e.key === 'Enter' && !e.shiftKey && handleSendMessage()}
+                  onKeyDown={(e) => e.key === 'Enter' && !e.nativeEvent.isComposing && !e.shiftKey && handleSendMessage()}
                   placeholder={
                     !hasAiAccess
                       ? `Chế độ chỉ xem (${roleDisplayName}). Cần quyền Quản trị viên để chat AI...`
@@ -1279,7 +1255,7 @@ export default function TopifyAI() {
                 />
                 <button
                   onClick={handleSendMessage}
-                  disabled={loading || !hasAiAccess || !inputMessage.trim()}
+                  disabled={loading || initializing || sending || !hasAiAccess || !inputMessage.trim()}
                   className="px-5 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white text-sm font-medium flex items-center gap-2 shadow-sm transition-all"
                 >
                   <Send className="w-4 h-4" />

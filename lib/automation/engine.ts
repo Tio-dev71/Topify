@@ -4,6 +4,7 @@ import os from 'os';
 import fs from 'fs';
 import { browserManager } from '@/lib/automation/browserManager';
 import { prisma } from '@/lib/db';
+import { generateSocialComment } from '@/lib/ai/9router';
 
 export interface TaskConfig {
   targetUrl?: string;
@@ -11,6 +12,15 @@ export interface TaskConfig {
   comments?: string[];
   useAiComment?: boolean;
   type: string;
+}
+
+async function selectComment(config: TaskConfig, postText: string) {
+  if (!config.useAiComment) {
+    const comments = config.comments?.filter(c => c.trim()) || [];
+    return comments[Math.floor(Math.random() * comments.length)];
+  }
+  const result = await generateSocialComment({ postText, postUrl: config.targetUrl }).catch(() => null);
+  return result?.isAiGenerated ? result.comment : null;
 }
 
 export class AutomationEngine {
@@ -131,97 +141,10 @@ export class AutomationEngine {
       if (clicked) {
         await this.safeWait(page, 3000, profileId);
 
-        let finalComment = (config.comments && config.comments.length > 0) 
-            ? config.comments[Math.floor(Math.random() * config.comments.length)]
-            : 'Hay quá ạ!';
-            
-        try {
-          let apiKey = process.env.GEMINI_API_KEY;
-          let deepseekKey = process.env.DEEPSEEK_API_KEY;
-          let deepseekBaseUrl = process.env.DEEPSEEK_BASE_URL || 'https://api.deepseek.com/chat/completions';
-          try {
-             const setting = await prisma.systemSetting.findUnique({ where: { key: 'GEMINI_API_KEY' } });
-             if (setting && setting.value) apiKey = setting.value;
-             const dsSetting = await prisma.systemSetting.findUnique({ where: { key: 'DEEPSEEK_API_KEY' } });
-             if (dsSetting && dsSetting.value) deepseekKey = dsSetting.value;
-          } catch(e) {
-             // Ignore db error
-          }
-          
-          console.log(`[AI DEBUG] useAiComment: ${config.useAiComment}, apiKey exists: ${!!apiKey}, postText length: ${postText ? postText.length : 0}`);
-          if (config.useAiComment && !apiKey && !deepseekKey) console.log('[AI DEBUG] Missing GEMINI_API_KEY or DEEPSEEK_API_KEY in .env or settings');
-          if (config.useAiComment && (!postText || postText.trim().length <= 10)) console.log('[AI DEBUG] postText is too short or empty: ' + postText);
-
-          if (config.useAiComment && (apiKey || deepseekKey) && postText && postText.trim().length > 10) {
-            console.log('Generating AI comment for: ' + postText.substring(0, 30).replace(/\n/g, ' ') + '...');
-            
-            const prompt = `You are a normal Facebook user. Write a short, natural, friendly comment in Vietnamese for this post: "${postText}".
-CRITICAL INSTRUCTION: Return ONLY the raw comment text. Do NOT wrap it in quotes. Do NOT add hashtags. Do NOT add conversational text like "Bình luận:". Just the exact text to type.`;
-            
-            try {
-              if (deepseekKey) {
-                const dsRes = await fetch(deepseekBaseUrl, {
-                  method: 'POST',
-                  headers: { 
-                    'Content-Type': 'application/json',
-                    'Authorization': `Bearer ${deepseekKey}`
-                  },
-                  body: JSON.stringify({
-                    model: 'deepseek-chat',
-                    messages: [{ role: 'user', content: prompt }],
-                    temperature: 0.7,
-                    max_tokens: 60
-                  })
-                });
-                
-                if (dsRes.ok) {
-                  const data = await dsRes.json();
-                  if (data.choices && data.choices[0] && data.choices[0].message) {
-                    finalComment = data.choices[0].message.content.trim().replace(/^["']|["']$/g, '');
-                    console.log('DeepSeek AI Comment generated: ' + finalComment);
-                  }
-                } else {
-                  console.log('DeepSeek API error:', await dsRes.text());
-                }
-              }
-              
-              if (!finalComment && apiKey) {
-                // Fallback to Gemini if DeepSeek fails or not configured
-            
-            const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${apiKey}`, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                contents: [{ parts: [{ text: prompt }] }],
-                generationConfig: { temperature: 0.7, maxOutputTokens: 60 }
-              })
-            });
-            
-            if (res.ok) {
-              const data = await res.json();
-              if (data.candidates && data.candidates[0].content.parts[0].text) {
-                finalComment = data.candidates[0].content.parts[0].text.trim().replace(/^["']|["']$/g, '');
-                console.log('AI Comment generated: ' + finalComment);
-              }
-            } else {
-              const errText = await res.text();
-              console.log('AI API error. Status: ' + res.status + ' Response: ' + errText);
-              // Fetch available models to debug
-              try {
-                const modelsRes = await fetch(`https://generativelanguage.googleapis.com/v1beta/models?key=${apiKey}`);
-                const modelsData = await modelsRes.json();
-                console.log('[AI DEBUG] Available models for this API Key:', modelsData.models ? modelsData.models.map((m: any) => m.name).join(', ') : modelsData);
-              } catch(e) {
-                console.log('[AI DEBUG] Failed to fetch models list');
-              }
-            } // end else
-            } // end if (!finalComment && apiKey)
-            } catch (err) {
-              console.log('AI API Exception:', err);
-            }
-          }
-        } catch (e) {
-          console.log('AI Comment failed, using fallback.', e);
+        const finalComment = await selectComment(config, postText);
+        if (!finalComment) {
+          await page.keyboard.press('Escape');
+          return;
         }
 
         await page.evaluate(() => {
@@ -668,67 +591,10 @@ CRITICAL INSTRUCTION: Return ONLY the raw comment text. Do NOT wrap it in quotes
     if (clicked) {
       await this.safeWait(page, 3000, profileId);
 
-      let finalComment = (config.comments && config.comments.length > 0) 
-          ? config.comments[Math.floor(Math.random() * config.comments.length)]
-          : 'Hay quá ạ!';
-          
-      try {
-        let apiKey = process.env.GEMINI_API_KEY;
-        let deepseekKey = process.env.DEEPSEEK_API_KEY;
-        let deepseekBaseUrl = process.env.DEEPSEEK_BASE_URL || 'https://api.deepseek.com/chat/completions';
-        
-        try {
-           const setting = await prisma.systemSetting.findUnique({ where: { key: 'GEMINI_API_KEY' } });
-           if (setting && setting.value) apiKey = setting.value;
-           const dsSetting = await prisma.systemSetting.findUnique({ where: { key: 'DEEPSEEK_API_KEY' } });
-           if (dsSetting && dsSetting.value) deepseekKey = dsSetting.value;
-        } catch(e) {}
-
-        if (config.useAiComment && (apiKey || deepseekKey) && postText && postText.trim().length > 10) {
-          const prompt = `You are a normal Facebook user. Write a short, natural, friendly comment in Vietnamese for this post: "${postText}".
-CRITICAL INSTRUCTION: Return ONLY the raw comment text. Do NOT wrap it in quotes. Do NOT add hashtags. Do NOT add conversational text like "Bình luận:". Just the exact text to type.`;
-          
-          if (deepseekKey) {
-            const dsRes = await fetch(deepseekBaseUrl, {
-              method: 'POST',
-              headers: { 
-                'Content-Type': 'application/json',
-                'Authorization': `Bearer ${deepseekKey}`
-              },
-              body: JSON.stringify({
-                model: 'deepseek-chat',
-                messages: [{ role: 'user', content: prompt }],
-                temperature: 0.7,
-                max_tokens: 60
-              })
-            });
-            if (dsRes.ok) {
-              const data = await dsRes.json();
-              if (data.choices && data.choices[0] && data.choices[0].message) {
-                finalComment = data.choices[0].message.content.trim().replace(/^["']|["']$/g, '');
-              }
-            }
-          }
-          
-          if (!finalComment && apiKey) {
-            const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${apiKey}`, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                contents: [{ parts: [{ text: prompt }] }],
-                generationConfig: { temperature: 0.7, maxOutputTokens: 60 }
-              })
-            });
-            if (res.ok) {
-              const data = await res.json();
-              if (data.candidates && data.candidates[0].content.parts[0].text) {
-                finalComment = data.candidates[0].content.parts[0].text.trim().replace(/^["']|["']$/g, '');
-              }
-            }
-          }
-        }
-      } catch (e) {
-        console.error('AI Comment generation error:', e);
+      const finalComment = await selectComment(config, postText);
+      if (!finalComment) {
+        await page.keyboard.press('Escape');
+        return;
       }
 
       console.log('Sending comment: ' + finalComment);

@@ -44,6 +44,7 @@ model VerificationToken {
 }
 
 model Workspace {
+  aiStudioStates   AiStudioState[]
   id               String            @id @default(cuid())
   name             String
   isActive         Boolean           @default(true)
@@ -110,6 +111,7 @@ model PasswordResetToken {
 }
 
 model User {
+  aiStudioStates        AiStudioState[]
   id                    String             @id @default(cuid())
   email                 String             @unique
   name                  String?
@@ -1306,4 +1308,18 @@ enum WithdrawalStatus {
   PROCESSING
   COMPLETED
   REJECTED
+}
+
+model AiStudioState {
+  id          String    @id @default(uuid())
+  workspaceId String
+  userId      String
+  kind        String
+  data        Json
+  revision    Int       @default(0)
+  updatedAt   DateTime  @default(now()) @updatedAt
+  workspace   Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  user        User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([workspaceId, userId, kind, updatedAt])
 }

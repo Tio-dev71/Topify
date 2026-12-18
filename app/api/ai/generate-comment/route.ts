@@ -1,56 +1,26 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { z } from 'zod';
 import { generateSocialComment } from '@/lib/ai/9router';
 
+const input = z.object({
+  postText: z.string().trim().min(10).max(50000),
+  postUrl: z.string().max(4096).optional(),
+  tone: z.string().max(100).optional(),
+  customPrompt: z.string().max(2000).optional(),
+  avoidComments: z.array(z.string().max(500)).max(30).optional(),
+});
+
 export async function POST(req: NextRequest) {
+  const body = input.safeParse(await req.json().catch(() => null));
+  const skip = (reason: string, status: number) => NextResponse.json({
+    success: false, skipped: true, isAiGenerated: false, reason,
+  }, { status });
+  if (!body.success) return skip('invalid_post', 400);
   try {
-    const body = await req.json().catch(() => ({}));
-    const {
-      postText,
-      tone = 'natural',
-      customPrompt,
-      postUrl,
-      profileId,
-      avoidComments,
-    } = body;
-
-    if (!postText || typeof postText !== 'string' || postText.trim().length === 0) {
-      const emptyFallbacks = [
-        'Thả tim cho bài viết nhé ❤️',
-        'Cập nhật hay quá ạ.',
-        'Ủng hộ bài viết này nha.',
-        'Nội dung rất đáng xem.',
-      ];
-      return NextResponse.json({
-        success: true,
-        comment: emptyFallbacks[Math.floor(Math.random() * emptyFallbacks.length)],
-        isAiGenerated: false,
-      });
-    }
-
-    const result = await generateSocialComment({
-      postText,
-      tone,
-      customPrompt,
-      postUrl: typeof postUrl === 'string' ? postUrl : undefined,
-      profileId: typeof profileId === 'string' ? profileId : undefined,
-      avoidComments: Array.isArray(avoidComments) ? avoidComments : undefined,
-    });
-
-    return NextResponse.json({
-      success: true,
-      comment: result.comment,
-      isAiGenerated: result.isAiGenerated,
-      modelUsed: result.modelUsed,
-    });
-  } catch (error: any) {
-    console.error('[API /api/ai/generate-comment] Error:', error);
-    return NextResponse.json(
-      {
-        success: false,
-        error: error?.message || 'Failed to generate comment',
-        comment: 'Thông tin rất đáng quan tâm.',
-      },
-      { status: 500 }
-    );
+    const result = await generateSocialComment(body.data, req.signal);
+    if (!result?.isAiGenerated || !result.comment) return skip('no_suitable_comment', 422);
+    return NextResponse.json({ success: true, ...result });
+  } catch {
+    return skip('gateway_unavailable', 503);
   }
 }
