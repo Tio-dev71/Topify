@@ -14,6 +14,17 @@ const post = (id: number, age = 10) => ({
 });
 
 describe('scheduled Facebook scans', () => {
+  it('distinguishes zero browser reads from one cached item that was already handled', async () => {
+    const result = await scanSources([
+      async () => ({ success: false, posts: [], error: 'Phiên đã đăng nhập đọc được 0 bài.' }),
+      async () => ({ success: true, source: 'database', posts: [post(9)] }),
+    ], [post(9).url]);
+    expect(result.posts).toEqual([]);
+    expect(result.message).toContain('đọc được 0 bài');
+    expect(result.message).toContain('Bộ nhớ đệm trên máy chủ trả về 1 bài');
+    expect(result.message).toContain('bỏ qua 1 bài');
+  });
+
   it('only shares history between matching destinations, including pending reviews', () => {
     const schedules = [
       { pageUrl: 'facebook.com/groups/1/', interactedPostUrls: [post(1).url], pendingReviewPostUrls: [post(2).url] },

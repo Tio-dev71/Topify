@@ -51,6 +51,7 @@ interface ScanResponse {
   success: boolean;
   posts?: ScannedPost[];
   stopScan?: boolean;
+  priorMessage?: string;
   readCount?: number;
   skippedCount?: number;
   filteredOutOldCount?: number;
@@ -74,7 +75,8 @@ export function historyForTarget(url: string, schedules: Array<{
     return parts.slice(0, parts[0] === 'groups' ? 2 : 1).join('/');
   }
   const key = target(url);
-  return [...new Set(schedules.filter(s => key && target(s.pageUrl) === key)
+  const shared = key === 'share';
+  return [...new Set(schedules.filter(s => shared || (key && target(s.pageUrl) === key))
     .flatMap(s => [...(s.interactedPostUrls || []), ...(s.pendingReviewPostUrls || [])]))];
 }
 
@@ -121,6 +123,10 @@ export async function scanSources(
       errors.add(result?.error || 'Không đọc được danh sách bài viết.');
       continue;
     }
+    const priorMessage = [...errors, result.priorMessage].filter(Boolean).join(' ');
+    const report = (summary: string) => ({
+      ...result, posts, priorMessage, message: [priorMessage, summary].filter(Boolean).join(' '),
+    });
     const now = Date.now();
     const skipped = new Set<string>();
     let sawOld = false;
@@ -138,17 +144,18 @@ export async function scanSources(
       return !key;
     });
     if (result.readCount && (posts.length || result.skippedCount || skipped.size || result.noRecentPosts || sawOld)) {
-      return {
-        ...result, posts,
-        message: scanSummary(result, posts.length, (result.skippedCount || 0) + skipped.size),
-      };
+      return report(scanSummary(result, posts.length, (result.skippedCount || 0) + skipped.size));
     }
-    if (posts.length) return { ...result, posts };
+    const label = result.source === 'database' ? 'Bộ nhớ đệm trên máy chủ'
+      : result.source === 'rapidapi' ? 'RapidAPI'
+      : result.source === 'playwright' ? 'Trình duyệt trên máy chủ' : 'Nguồn dự phòng';
+    const origin = result.source || priorMessage ? label + ' trả về ' + (result.posts?.length || 0) + ' bài. ' : '';
+    if (posts.length) return origin ? report(origin + 'Còn ' + posts.length + ' bài phù hợp.') : { ...result, posts };
     if (skipped.size) {
-      return { ...result, posts: [], message: `Đã bỏ qua ${skipped.size} bài trong 48h có trong lịch sử hoặc chờ kiểm tra.` };
+      return report(origin + 'Đã bỏ qua ' + skipped.size + ' bài trong 48h có trong lịch sử hoặc chờ kiểm tra.');
     }
     if (result.noRecentPosts || sawOld) {
-      return { ...result, posts: [], noRecentPosts: true, message: result.message || 'Chỉ thấy bài ngoài khoảng 48 giờ trong phần đã quét.' };
+      return { ...report(origin + (result.message || 'Chỉ thấy bài ngoài khoảng 48 giờ trong phần đã quét.')), noRecentPosts: true };
     }
     errors.add('Chưa đọc được bài hoặc giờ đăng.');
   }

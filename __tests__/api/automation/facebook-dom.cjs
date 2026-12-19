@@ -61,6 +61,21 @@ async function main() {
       assert.equal(anonymousLaunches, 0);
       assert.ok(visits.some(url => url.includes('/SomePage/')));
       assert.ok(visits.some(url => url.includes('/groups/1/')));
+      // Chronological group feed has no usable links. Retry the same group's normal feed.
+      session.on('page', tab => { tab.waitForTimeout = async () => {}; });
+      await session.route('**/groups/2/**', route => {
+        const url = new URL(route.request().url());
+        const body = url.searchParams.has('sorting_setting') ? '<main></main>' :
+          '<main><section><h3>Group</h3><a href="/groups/2/?multi_permalinks=321">14 giờ</a>' +
+          '<div data-ad-preview="message">Bài trong nhóm</div></section></main>';
+        return route.fulfill({ contentType: 'text/html; charset=utf-8', body });
+      });
+      const progress = [];
+      const recovered = await scanFacebookPostsLocal({ targetUrl: 'facebook.com/groups/2', limit: 1,
+        accounts, authToken: 'fixture', onProgress: event => progress.push(event) });
+      assert.deepEqual(recovered.posts.map(p => p.id), ['321']);
+      assert.ok(progress.some(event => event.standard));
+      assert.equal(anonymousLaunches, 0);
     } finally {
       global.fetch = originalFetch;
       chromium.launch = launch;

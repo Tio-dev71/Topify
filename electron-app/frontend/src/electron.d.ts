@@ -31,7 +31,7 @@ declare global {
       runFacebookLogin?: (accountData: any) => Promise<any>;
       startAutomationTask?: (taskData: any) => Promise<any>;
       stopAutomationTask?: (data: any) => Promise<any>;
-      onFacebookScanProgress?: (callback: (data: { scanId: string; read: number; skipped: number; scrolls: number; eligible: number }) => void) => () => void;
+      onFacebookScanProgress?: (callback: (data: { scanId: string; source: string; standard?: boolean; read: number; skipped: number; scrolls: number; eligible: number }) => void) => () => void;
       scanFacebookPosts?: (data: { scanId?: string; fullWindow?: boolean; skip?: string[]; authToken?: string; workspaceId?: string; targetUrl: string; limit?: number; maxAgeHours?: number; accounts?: { id: string; uid?: string | null; status: string; profileId?: string; proxy?: unknown }[] }) => Promise<{ success: boolean; pageName?: string; avatarUrl?: string | null; posts?: any[]; filteredOutOldCount?: number; noRecentPosts?: boolean; message?: string; source?: string; error?: string }>;
       getActiveBrowsers?: () => Promise<Array<{ profileId: string; status: string; url?: string; title?: string; screenshot?: string; timestamp?: number }>>;
       closeActiveBrowser?: (profileId: string) => Promise<{ success: boolean; error?: string }>;

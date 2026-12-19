@@ -46,6 +46,37 @@ async function main() {
     assert.equal(done.skippedCount, 2);
     assert.deepEqual(done.posts, []);
 
+    // The page can have a second, unrelated feed, or just comments with article roles.
+    await page.evaluate(() => {
+      document.querySelector('main').innerHTML = '<div role="feed"></div>' +
+        '<section><header><h3>Stayea</h3><a href="/Stayea/posts/12345">14 giờ</a></header>' +
+        '<div data-ad-preview="message">Nội dung 1 giờ</div>' +
+        '<div role="article" aria-label="Bình luận"><a href="/Stayea/posts/9123/">1 phút</a></div></section>' +
+        '<section><h3>Stayea</h3><a href="#">15 giờ</a><div data-ad-preview="message">Bài tiếp theo</div></section>';
+      document.querySelector('a[href="#"]').addEventListener('mouseenter', e => e.target.href = '/Stayea/posts/12346');
+    });
+    const stayea = 'https://www.facebook.com/Stayea/';
+    const timed = await extractPostsFromLoadedPage(page, stayea, 2, 48);
+    assert.deepEqual(timed.posts.map(p => p.id), ['12345', '12346']);
+    assert.equal(Math.round((Date.now() - Date.parse(timed.posts[0].postedAt)) / 3600000), 14);
+    // A moving scroll position is not evidence that the post parser is working.
+    let turns = 0;
+    const blank = await extractPostsFromLoadedPage({
+      ...tab, evaluate: async fn => fn.name === 'readFeed' ? {
+        top: 500 * turns++, height: 1, viewport: 1, items: [], containers: 3, hover: [],
+      } : null, waitForTimeout: async () => {},
+    }, base, 5, 48, { fullWindow: true });
+    assert.equal(blank.stopReason, 'unreadable');
+    assert.ok(blank.scrolls < 16);
+    assert.equal(blank.readCount, 0);
+    await put(row(87) + row(88, '14 giờ') + row(89));
+    const shared = { ...tab, url: () => base + 'permalink/88/' };
+    const direct = await extractPostsFromLoadedPage(shared, 'https://www.facebook.com/share/p/sample/', 5, 48, {fullWindow:true});
+    assert.deepEqual(direct.posts.map(p => p.id), ['88']);
+    const handled = await extractPostsFromLoadedPage(shared, base + 'permalink/88/', 5, 48, {skip:[base + 'posts/88/']});
+    assert.equal(handled.skippedCount, 1);
+    assert.deepEqual(handled.posts, []);
+
     // Exercise real Chrome scrolling and lazy loading, including a nested scroll container.
     for (const nested of [true, false]) {
       await page.evaluate(({ base, nested }) => {

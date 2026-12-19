@@ -478,7 +478,10 @@ function buildScanNavigationUrl(rawUrl) {
       const m = parsed.pathname.match(/\/groups\/([^/?#]+)/i);
       const slug = m ? m[1] : '';
       const base = slug ? `https://www.facebook.com/groups/${slug}/` : `${parsed.origin}${parsed.pathname}`;
-      return `${base}?sorting_setting=CHRONOLOGICAL`;
+      const post = parsed.pathname.match(/^\/groups\/[^/]+\/(?:posts|permalink)\/([\w-]+)\/?$/i)?.[1] ||
+        parsed.searchParams.get('multi_permalinks');
+      if (post && /^[\w-]+$/.test(post)) return base + 'permalink/' + post + '/';
+      return base + '?sorting_setting=CHRONOLOGICAL';
     }
     return ('https://www.facebook.com' + parsed.pathname).replace(/\/+$/, '') + '/';
   } catch {
@@ -486,17 +489,22 @@ function buildScanNavigationUrl(rawUrl) {
   }
 }
 
+const directPost = url => /^\/share\/p\/|^\/groups\/[^/]+\/(?:permalink|posts)\//i.test(new URL(url).pathname);
+
 function emptyScanResult(res, hours, source) {
   const base = { ...res, source, posts: [] };
+  const label = source === 'local_playwright_auth' ? 'Phiên đã đăng nhập' : 'Trình duyệt công khai';
   if (res.skippedCount) return { ...base, success: true };
   if (res.unknownTimeCount) {
-    return { ...base, success: false, error: `Chưa đọc được giờ đăng của ${res.unknownTimeCount} bài.` };
+    return { ...base, success: false, error: `${label} chưa đọc được giờ đăng của ${res.unknownTimeCount} bài.` };
   }
   if (res.filteredOutOldCount) {
     return { ...base, success: true, noRecentPosts: true,
       message: `Chỉ đọc được ${res.filteredOutOldCount} bài ngoài khoảng ${hours}h.` };
   }
-  return { ...base, success: false, error: source === 'local_playwright_auth' ? 'Phiên đã đăng nhập chưa đọc được liên kết bài viết. Kiểm tra quyền xem trang hoặc nhóm.' : 'Trình duyệt công khai chưa đọc được bài.' };
+  const why = res.blocked ? 'Facebook đang hiển thị hộp thoại đăng nhập.'
+    : res.containers ? 'Có nội dung nhưng thiếu liên kết bài viết hợp lệ.' : 'Chưa thấy bài viết hiển thị.';
+  return { ...base, success: false, error: label + ' đọc được 0 bài sau ' + res.scrolls + ' lần cuộn. ' + why };
 }
 
 /**
@@ -523,28 +531,31 @@ async function scanFacebookPostsLocal({
   const options = {
     fullWindow: fullWindow === true,
     skip: Array.isArray(skip) ? skip.filter(x => typeof x === 'string') : [],
-    progress: onProgress,
+    progress: data => onProgress?.({ ...data, source: 'local_playwright_auth' }),
   };
   const matches = a => !!a.profileId && /^[a-zA-Z0-9_-]+$/.test(a.profileId);
   const available = liveAccounts.filter(matches);
   // Use one authorized profile. A manual window is read in a separate tab only.
-  const chosen = available.find(a => {
+  const opened = available.filter(a => {
     const ctx = activeBrowsers.get(a.profileId);
     return ctx && (ctx.proxyConfigStr || '') === (a.proxy || '');
-  }) || available.find(a => fs.existsSync(path.join(os.homedir(), '.autopost', 'profiles', a.profileId, 'Default', 'Preferences')));
+  });
+  const chosen = opened.find(a => activeBrowsers.get(a.profileId).pages().some(page =>
+    buildScanNavigationUrl(page.url()) === navUrl
+  )) || opened[0] || available.find(a => fs.existsSync(path.join(os.homedir(), '.autopost', 'profiles', a.profileId, 'Default', 'Preferences')));
   const session = chosen && await health.exclusive(chosen.profileId, async () => {
     const auth = { authToken, workspaceId };
     await health.preflight(chosen, auth);
     return scanProfile(chosen, navUrl, limit, resolvedMaxAgeHours, auth, options);
   }).catch(err => ({ success: false, posts: [], stopScan: !!err.accountStatus, error: err.healthError ? err.message : 'Không đọc được hồ sơ.' }));
   if (session?.success || session?.stopScan) return session;
-  const result = await scanPublic(navUrl, limit, resolvedMaxAgeHours, options);
-  if (result?.success) return result;
-  if (session) return session;
-  return { success: false, posts: [], error: [
-    available.length ? 'Máy này chưa có hồ sơ Chrome đã lưu của tài khoản LIVE.' : 'Chưa có hồ sơ Facebook LIVE sẵn sàng.',
-    result?.error || 'Không đọc được bài công khai.',
-  ].join(' ') };
+  const priorMessage = session?.error || (available.length
+    ? 'Máy này chưa có hồ sơ Chrome đã lưu của tài khoản LIVE.' : 'Chưa có hồ sơ Facebook LIVE sẵn sàng.');
+  const result = await scanPublic(navUrl, limit, resolvedMaxAgeHours, {
+    ...options, progress: data => onProgress?.({ ...data, source: 'local_playwright' }),
+  });
+  if (result?.success) return { ...result, priorMessage };
+  return { success: false, posts: [], stopScan: directPost(navUrl), error: priorMessage + ' ' + (result?.error || 'Không đọc được bài công khai.') };
 }
 
 async function scanPublic(navUrl, limit, resolvedMaxAgeHours, options) {
@@ -576,7 +587,10 @@ async function scanPublic(navUrl, limit, resolvedMaxAgeHours, options) {
     await safeWait(page, 2500);
     await dismissFacebookPopups(page);
 
-    if (!page.url().includes('/login') && !page.url().includes('checkpoint')) {
+    if (health.gateFromUrl(page.url())) {
+      return { success: false, posts: [], error: 'Facebook yêu cầu đăng nhập để xem nội dung công khai.' };
+    }
+    if (/^https:\/\/(?:[a-z0-9-]+\.)*facebook\.com\//i.test(page.url())) {
       const res = await extractPostsFromLoadedPage(page, navUrl, limit, resolvedMaxAgeHours, options);
       anonymousResult = res.posts.length
         ? { ...res, success: true, noRecentPosts: false, source: 'local_playwright' }
@@ -616,7 +630,23 @@ async function scanProfile(account, navUrl, limit, hours, auth, options) {
         throw Object.assign(new Error('Facebook đã chuyển khỏi nhóm cần quét.'), { healthError: true });
       }
     };
-    const res = await extractPostsFromLoadedPage(page, navUrl, limit, hours, { ...options, check });
+    let res = await extractPostsFromLoadedPage(page, navUrl, limit, hours, { ...options, check });
+    // The chronological view can be empty even when the normal group feed is visible.
+    // Reuse this tab once, only for a confirmed session and a completely unreadable feed.
+    if (!res.readCount && !res.blocked && new URL(navUrl).searchParams.has('sorting_setting')) {
+      await check();
+      const standard = navUrl.split('?')[0];
+      const response = await page.goto(standard, { waitUntil: 'domcontentloaded', timeout: 30000 });
+      await check();
+      if (response?.ok()) {
+        const offset = res.scrolls;
+        res = await extractPostsFromLoadedPage(page, standard, limit, hours, {
+          ...options, check,
+          progress: data => options.progress?.({ ...data, scrolls: offset + data.scrolls, standard: true }),
+        });
+        res.scrolls += offset;
+      }
+    }
     await check();
     return res.posts.length
       ? { ...res, success: true, noRecentPosts: false, source: 'local_playwright_auth' }

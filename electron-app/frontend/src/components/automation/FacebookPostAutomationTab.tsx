@@ -306,16 +306,19 @@ export function FacebookPostAutomationTab() {
     const targetUrl = scanUrl.trim();
     const params = { targetUrl, limit: limit || 50, maxAgeHours: MAX_POST_AGE_HOURS };
     const local = window.electron?.scanFacebookPosts;
-    const server = async () => (await api.post('/automation/facebook-posts', {
-      action: 'scan', ...params,
-    }, { timeout: 60000 })).data;
+    const report = scheduled ? setQueueMessage : setScanStep;
+    const server = async () => {
+      report('Đang kiểm tra nguồn dự phòng trên máy chủ…');
+      return (await api.post('/automation/facebook-posts', {
+        action: 'scan', ...params,
+      }, { timeout: 60000 })).data;
+    };
     const desktop = async () => {
       const scanId = crypto.randomUUID();
       const off = window.electron?.onFacebookScanProgress?.(data => {
         if (data.scanId !== scanId) return;
-        const message = 'Đã đọc ' + data.read + ' bài · Bỏ qua ' + data.skipped + ' · Cuộn ' + data.scrolls + ' lần';
-        if (scheduled) setQueueMessage(message);
-        else setScanStep(message);
+        const label = data.standard ? 'Bảng tin mặc định' : data.source === 'local_playwright_auth' ? 'Đã đăng nhập' : 'Công khai';
+        report(label + ' · Đọc ' + data.read + ' bài · Bỏ qua ' + data.skipped + ' · Cuộn ' + data.scrolls + ' lần');
       });
       try {
         const latest = await api.get<FbAccount[]>('/facebook-accounts');
@@ -663,7 +666,7 @@ export function FacebookPostAutomationTab() {
       if (res.success && res.posts.length > 0) {
         setScannedPosts(res.posts);
         setPageTitle(res.pageName || 'Fanpage Facebook');
-        setSelectedPostIds(scanLimit === 0 ? new Set<string>() : new Set(res.posts.map(p => p.id)));
+        setSelectedPostIds(scanLimit === 0 || /\/(?:share\/p|groups\/[^/]+\/(?:posts|permalink))\//i.test(urlToScan) ? new Set<string>() : new Set(res.posts.map(p => p.id)));
         toast.success(`Đã quét thành công ${res.posts.length} bài viết trong ${MAX_POST_AGE_HOURS}h qua từ Facebook!`);
         fetchTrackedPages();
       } else if (res.success && (res.message || res.noRecentPosts)) {
