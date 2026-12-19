@@ -1,3 +1,7 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { reserveFacebookCall } from '@/lib/rapidapi/facebook-budget';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { scrapeFacebookPostsUnified } from '@/lib/facebook-scraper';
 import { NextRequest } from 'next/server';
@@ -160,6 +164,25 @@ describe('Facebook Automation: Scan Latest Posts & Auto Like (50đ) / Comment (7
   });
 
   describe('GET /api/automation/facebook-posts', () => {
+    it('reports the shared limit and attributes requests to the scheduled target in this workspace', async () => {
+      const dir = mkdtempSync(join(tmpdir(), 'topify-api-'));
+      vi.stubEnv('FACEBOOK_RAPIDAPI_STATE_DIR', dir);
+      vi.stubEnv('FACEBOOK_RAPIDAPI_DAILY_LIMIT', '18');
+      try {
+        const pageUrl = 'https://www.facebook.com/Example/';
+        mockTasks.push({ id: 's1', type: 'fb_page_schedule', config: { pageUrl } });
+        reserveFacebookCall('https://m.facebook.com/example', 'ws_fb_auto_test');
+        reserveFacebookCall(pageUrl, 'other');
+        const res = await GET(new NextRequest('http://localhost:3000/api/automation/facebook-posts'));
+        const data = await res.json();
+        expect(data.facebookApiUsage).toMatchObject({ used: 2, limit: 18 });
+        expect(data.schedules[0].apiCallsToday).toBe(1);
+      } finally {
+        vi.unstubAllEnvs();
+        rmSync(dir, { recursive: true });
+      }
+    });
+
     it('returns system pricing, aggregate stats, and empty task list initially', async () => {
       const req = new NextRequest('http://localhost:3000/api/automation/facebook-posts');
       const res = await GET(req);
@@ -200,6 +223,8 @@ describe('Facebook Automation: Scan Latest Posts & Auto Like (50đ) / Comment (7
 
     it.each([
       [429, { rateLimited: true }],
+      [429, { budgetError: 'daily', retryAt: Date.parse('2026-12-19T17:00:00Z') }],
+      [503, { budgetError: 'storage' }],
       [422, { unknownTimeCount: 2 }],
     ] as const)('reports incomplete scans as %i', async (status, fields) => {
       vi.mocked(scrapeFacebookPostsUnified).mockResolvedValueOnce({

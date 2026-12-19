@@ -51,7 +51,7 @@ export function facebookKeyPool(raw: string, stateDir?: string) {
     }
   }
 
-  return async function request(client: AxiosInstance, path: Endpoint, params: Record<string, string>) {
+  return async function request(client: AxiosInstance, path: Endpoint, params: Record<string, string>, beforeSend?: () => void) {
     if (!keys.length) throw new FacebookApiError(503);
     const start = current;
     let next = Infinity;
@@ -67,6 +67,7 @@ export function facebookKeyPool(raw: string, stateDir?: string) {
       }
       const throttle = getUntil('throttle');
       if (throttle > Date.now()) throw new FacebookApiError(429, throttle);
+      beforeSend?.();
       try {
         const res = await client.get('https://' + host + path, {
           headers: { 'X-RapidAPI-Host': host, 'X-RapidAPI-Key': keys[index] },

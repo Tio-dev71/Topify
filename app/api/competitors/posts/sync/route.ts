@@ -320,6 +320,7 @@ export async function POST(req: NextRequest) {
       if (collectedPosts.length < 5) {
         try {
           const { posts: fbItems } = await getFacebookDeepPosts(targetUrl, {
+            workspaceId: page.workspaceId,
             maxPages: 12,
             minPosts: 20,
             stopBeforeDate: startOfTodayVN,

@@ -27,6 +27,8 @@ export interface FacebookScrapeResult {
   filteredOutOldCount?: number;
   noRecentPosts?: boolean;
   rateLimited?: boolean;
+  budgetError?: 'daily' | 'storage';
+  retryAt?: number;
   unknownTimeCount?: number;
 }
 
@@ -59,7 +61,8 @@ export function normalizeFacebookUrl(input: string): {
       slug = match ? match[1] : 'group';
     } else {
       const match = parsed.pathname.match(/\/([^/?#]+)/i);
-      slug = match && !['watch', 'reel', 'stories', 'share', 'permalink.php'].includes(match[1])
+      const profileId = parsed.pathname === '/profile.php' && parsed.searchParams.get('id');
+      slug = profileId && /^\d+$/.test(profileId) ? profileId : match && !['watch', 'reel', 'stories', 'share', 'permalink.php'].includes(match[1])
         ? match[1]
         : 'page';
     }
@@ -579,6 +582,8 @@ export async function scrapeFacebookPostsUnified(
   let liveFilteredOutOld = 0;
   let unknownTimeCount = 0;
   let rateLimited = false;
+  let budgetError: FacebookScrapeResult['budgetError'];
+  let retryAt: number | undefined;
 
   // 1. Fetch Mobile Meta info first (super fast and lightweight)
   try {
@@ -609,8 +614,10 @@ export async function scrapeFacebookPostsUnified(
   // 3. If Playwright returned nothing (and wasn't simply filtered to 0 by 48h window), try RapidAPI
   if (finalPosts.length === 0 && liveFilteredOutOld === 0) {
     try {
-      const rapidRes = await getFacebookDeepPosts(normalizedUrl, { maxPages: 2, minPosts: limit });
+      const rapidRes = await getFacebookDeepPosts(normalizedUrl, { maxPages: 2, minPosts: limit, workspaceId: userWorkspaceId });
       rateLimited = Boolean(rapidRes?.rateLimited);
+      budgetError = rapidRes?.budgetError;
+      retryAt = rapidRes?.retryAt;
       if (rapidRes?.posts && rapidRes.posts.length > 0) {
         source = 'rapidapi';
         const mappedRapid: ScrapedFacebookPost[] = rapidRes.posts.map((p: any, idx: number) => {
@@ -714,18 +721,27 @@ export async function scrapeFacebookPostsUnified(
     }
   }
 
+  const result: FacebookScrapeResult = {
+    pageName: resolvedPageName,
+    avatarUrl: resolvedAvatar,
+    posts: finalPosts,
+    source,
+    filteredOutOldCount: liveFilteredOutOld,
+    unknownTimeCount,
+    rateLimited, budgetError, retryAt,
+    noRecentPosts: finalPosts.length === 0 && liveFilteredOutOld > 0 && !unknownTimeCount && !rateLimited && !budgetError,
+  };
+
   // 5. Save or Sync with Competitor Database (F051)
   if (finalPosts.length > 0 && source !== 'database') {
     try {
-      // Find or create CompetitorPage
+      // URLs are globally unique. Never update another workspace's cached posts.
       let compPage = await prisma.competitorPage.findFirst({
-        where: {
-          OR: [
-            { url: { contains: slug } },
-            { url: normalizedUrl },
-          ],
-        },
+        where: { url: { in: [normalizedUrl, normalizedUrl.replace(/\/$/, ''), inputUrl] } },
       });
+      if (compPage && compPage.workspaceId !== (userWorkspaceId || null)) {
+        return result;
+      }
 
       if (!compPage) {
         compPage = await prisma.competitorPage.create({
@@ -792,15 +808,6 @@ export async function scrapeFacebookPostsUnified(
     }
   }
 
-  return {
-    pageName: resolvedPageName,
-    avatarUrl: resolvedAvatar,
-    posts: finalPosts,
-    source,
-    filteredOutOldCount: liveFilteredOutOld,
-    unknownTimeCount,
-    rateLimited,
-    noRecentPosts: finalPosts.length === 0 && liveFilteredOutOld > 0 && !unknownTimeCount && !rateLimited,
-  };
+  return result;
 }
 

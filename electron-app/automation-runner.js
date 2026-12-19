@@ -22,7 +22,6 @@ const {
 const { getOrCreateDeviceProfile, injectDeviceFingerprint } = require('./device-fingerprint');
 const {
   DEFAULT_MAX_POST_AGE_HOURS,
-  extractPostDedupeKeys,
   pickBestPostDate,
   isPostWithinMaxAge,
 } = require('./fb-post-time');
@@ -835,20 +834,26 @@ async function startAutomationTask(taskData) {
 function buildScanNavigationUrl(rawUrl) {
   let clean = String(rawUrl || '').trim();
   if (!clean) return '';
-  if (!clean.startsWith('http://') && !clean.startsWith('https://')) {
-    clean = `https://www.facebook.com/${clean.replace(/^\/+/, '')}`;
+  if (!/^https?:\/\//i.test(clean)) {
+    clean = /^(?:[\w-]+\.)*(?:facebook\.com|fb\.com)(?:\/|$)/i.test(clean)
+      ? 'https://' + clean : 'https://www.facebook.com/' + clean.replace(/^\/+/, '');
   }
   try {
     const parsed = new URL(clean);
+    if (!/(^|\.)(facebook|fb)\.com$/i.test(parsed.hostname) || parsed.port || parsed.username || parsed.password) return '';
+    if (parsed.pathname === '/profile.php') {
+      const id = parsed.searchParams.get('id');
+      return id && /^\d+$/.test(id) ? 'https://www.facebook.com/' + id + '/' : '';
+    }
     if (parsed.pathname.includes('/groups/')) {
       const m = parsed.pathname.match(/\/groups\/([^/?#]+)/i);
       const slug = m ? m[1] : '';
       const base = slug ? `https://www.facebook.com/groups/${slug}/` : `${parsed.origin}${parsed.pathname}`;
       return `${base}?sorting_setting=CHRONOLOGICAL`;
     }
-    return `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, '') + '/';
+    return ('https://www.facebook.com' + parsed.pathname).replace(/\/+$/, '') + '/';
   } catch {
-    return clean;
+    return '';
   }
 }
 
@@ -1096,16 +1101,13 @@ function emptyScanResult(res, hours, source) {
 
 /**
  * Quét bài viết mới trực tiếp từ trình duyệt Playwright cục bộ (IP dân cư / Profile LIVE).
- * Ưu tiên chạy ẩn nhẹ nhàng (headless), nếu Group yêu cầu đăng nhập sẽ mượn 1 nick LIVE đã có sẵn phiên.
+ * Chỉ đọc bằng phiên cục bộ sẵn có hoặc trình duyệt công khai. Không tự đăng nhập để quét.
  */
 async function scanFacebookPostsLocal({
   targetUrl,
   limit = 5,
   maxAgeHours = DEFAULT_MAX_POST_AGE_HOURS,
   accounts = [],
-  skipUrls = [],
-  authToken,
-  workspaceId,
 } = {}) {
   const navUrl = buildScanNavigationUrl(targetUrl);
   if (!navUrl) {
@@ -1115,7 +1117,22 @@ async function scanFacebookPostsLocal({
 
   console.log(`[LocalScan] Bắt đầu quét bài viết cục bộ (<= ${resolvedMaxAgeHours}h) cho: ${navUrl}`);
 
-  // Tier 1: Mở trình duyệt sạch headless bằng IP máy người dùng (nhanh, không đụng vào profile nick)
+  const liveAccounts = Array.isArray(accounts)
+    ? accounts.filter(a => a && (a.status === 'LIVE' || a.status === 'ACTIVE'))
+    : [];
+  const profileId = a => a.profileId || a.id || (a.uid ? 'profile_' + a.uid : '');
+  const chosen = liveAccounts.find(a => activeBrowsers.has(profileId(a)))
+    || liveAccounts.find(a => {
+      const id = profileId(a);
+      return id && /^[a-z0-9_-]+$/i.test(id) && fs.existsSync(path.join(os.homedir(), '.autopost', 'profiles', id));
+    });
+  const session = chosen && await scanProfile(chosen, navUrl, limit, resolvedMaxAgeHours);
+  if (session?.success) return session;
+  const result = await scanPublic(navUrl, limit, resolvedMaxAgeHours);
+  return result || session || { success: false, posts: [], error: 'Không đọc được bài công khai hoặc phiên đăng nhập.' };
+}
+
+async function scanPublic(navUrl, limit, resolvedMaxAgeHours) {
   let anonymousBrowser = null;
   let anonymousResult = null;
   try {
@@ -1149,43 +1166,19 @@ async function scanFacebookPostsLocal({
       anonymousResult = res.posts.length
         ? { ...res, success: true, noRecentPosts: false, source: 'local_playwright' }
         : emptyScanResult(res, resolvedMaxAgeHours, 'local_playwright');
-      const skipped = new Set(skipUrls.flatMap(url => Array.from(extractPostDedupeKeys(url))));
-      const hasUnseen = res.posts.some(p => !Array.from(extractPostDedupeKeys(p.url)).some(k => skipped.has(k)));
-      if (hasUnseen || (!navUrl.includes('/groups/') && anonymousResult.success)) return anonymousResult;
-    } else {
-      console.log(`[LocalScan] Facebook yêu cầu đăng nhập (${page.url()}), chuyển sang thử bằng profile nick LIVE...`);
     }
   } catch (err) {
-    console.warn('[LocalScan] Lỗi Tier 1 (anonymous):', err.message);
+    console.warn('[LocalScan] Lỗi quét công khai:', err.message);
   } finally {
     if (anonymousBrowser) {
       await anonymousBrowser.close().catch(() => {});
     }
   }
 
-  // Tier 2: Group riêng tư / yêu cầu đăng nhập -> mượn 1 nick LIVE (ưu tiên nick đang mở sẵn hoặc đã có profile cục bộ)
-  const liveAccounts = Array.isArray(accounts)
-    ? accounts.filter((a) => a && (a.status === 'LIVE' || a.status === 'ACTIVE'))
-    : [];
+  return anonymousResult;
+}
 
-  if (liveAccounts.length === 0) {
-    if (anonymousResult) return anonymousResult;
-    return { success: false, posts: [], error: 'Không quét được bài (Group yêu cầu đăng nhập và chưa có nick LIVE).' };
-  }
-
-  // Chọn nick đang mở sẵn trước; nếu không có thì chọn nick đã có thư mục profile cục bộ
-  let chosenAcc = liveAccounts.find((a) => {
-    const pid = a.profileId || a.id || (a.uid ? `profile_${a.uid}` : '');
-    return pid && activeBrowsers.has(pid);
-  });
-  if (!chosenAcc) {
-    chosenAcc = liveAccounts.find((a) => {
-      const pid = a.profileId || a.id || (a.uid ? `profile_${a.uid}` : '');
-      const dir = pid ? path.join(os.homedir(), '.autopost', 'profiles', pid) : '';
-      return dir && fs.existsSync(dir);
-    }) || liveAccounts[0];
-  }
-
+async function scanProfile(chosenAcc, navUrl, limit, resolvedMaxAgeHours) {
   const safeProfileId = chosenAcc.profileId || chosenAcc.id || (chosenAcc.uid ? `profile_${chosenAcc.uid}` : `profile_${Date.now()}`);
   let browser = activeBrowsers.get(safeProfileId);
   let openedTempBrowser = false;
@@ -1226,13 +1219,14 @@ async function scanFacebookPostsLocal({
       }
 
       browser._proxyCleanup = proxyCleanup;
-      await injectDeviceFingerprint(browser, deviceProfile);
       openedTempBrowser = true;
+      await injectDeviceFingerprint(browser, deviceProfile);
     }
 
+    const cookies = await browser.cookies('https://www.facebook.com');
+    if (!cookies.some(c => c.name === 'c_user' && c.value)) return null;
     const page = await browser.newPage();
     try {
-      await ensureFacebookAuthenticated(browser, page, chosenAcc, safeProfileId, { authToken, workspaceId });
       await page.goto(navUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
       await safeWait(page, 2500);
       await dismissFacebookPopups(page);
@@ -1254,13 +1248,12 @@ async function scanFacebookPostsLocal({
           source: 'local_playwright_auth',
         };
       }
-      if (anonymousResult?.posts.length && !res.unknownTimeCount) return anonymousResult;
       return emptyScanResult(res, resolvedMaxAgeHours, 'local_playwright_auth');
     } finally {
       await page.close().catch(() => {});
     }
   } catch (err) {
-    console.warn('[LocalScan] Lỗi Tier 2 (authenticated):', err.message);
+    console.warn('[LocalScan] Lỗi phiên cục bộ:', err.message);
     return { success: false, posts: [], error: err.message };
   } finally {
     if (openedTempBrowser && browser) {

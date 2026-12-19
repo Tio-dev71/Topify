@@ -44,7 +44,7 @@ function isPostWithin48Hours(post: ScannedPost, nowMs: number = Date.now()): boo
   if (!post.postedAt) return false;
   const ts = Date.parse(String(post.postedAt));
   if (!Number.isFinite(ts)) return false;
-  return nowMs - ts <= MAX_POST_AGE_HOURS * 3600 * 1000;
+  return ts <= nowMs && nowMs - ts <= MAX_POST_AGE_HOURS * 3600 * 1000;
 }
 
 interface ScanResponse {
@@ -68,8 +68,6 @@ export async function scanSources(
 ): Promise<ScanResponse & { posts: ScannedPost[] }> {
   const excluded = new Set(skip.flatMap(extractPostDedupeKeys));
   const errors = new Set<string>();
-  const skipped = new Set<string>();
-  let empty: ScanResponse | undefined;
   for (const source of sources) {
     let result: ScanResponse;
     try {
@@ -83,25 +81,31 @@ export async function scanSources(
       continue;
     }
     const now = Date.now();
+    const skipped = new Set<string>();
+    let sawOld = false;
     const posts = (result.posts || []).filter(post => {
-      if (!isPostWithin48Hours(post, now)) return false;
       const keys = extractPostDedupeKeys(post.url);
+      if (!keys.length || post.postedAtKnown === false || !post.postedAt) return false;
+      const ts = Date.parse(post.postedAt);
+      if (!Number.isFinite(ts) || ts > now) return false;
+      if (!isPostWithin48Hours(post, now)) {
+        sawOld = true;
+        return false;
+      }
       const key = keys.find(k => excluded.has(k));
       if (key) skipped.add(key);
-      return keys.length > 0 && !key;
+      return !key;
     });
     if (posts.length) return { ...result, posts };
-    if (result.noRecentPosts) empty = result;
-    else if (!result.posts?.length || result.posts.some(p => !p.postedAt || p.postedAtKnown === false || !Number.isFinite(Date.parse(p.postedAt)))) {
-      errors.add('Chưa đọc được bài hoặc giờ đăng.');
+    if (skipped.size) {
+      return { ...result, posts: [], message: `Đã bỏ qua ${skipped.size} bài trong 48h có trong lịch sử hoặc chờ kiểm tra.` };
     }
+    if (result.noRecentPosts || sawOld) {
+      return { ...result, posts: [], noRecentPosts: true, message: result.message || 'Chỉ thấy bài ngoài khoảng 48 giờ trong phần đã quét.' };
+    }
+    errors.add('Chưa đọc được bài hoặc giờ đăng.');
   }
-  const details = Array.from(errors).join(' ');
-  if (skipped.size) {
-    return { success: true, posts: [], message: `Đã bỏ qua ${skipped.size} bài trong 48h có trong lịch sử hoặc chờ kiểm tra. ${details}`.trim() };
-  }
-  if (details) return { success: false, posts: [], error: details };
-  return { ...empty, success: true, posts: [], noRecentPosts: true, message: 'Chỉ thấy bài ngoài khoảng 48 giờ trong phần đã quét.' };
+  return { success: false, posts: [], error: Array.from(errors).join(' ') || 'Không có nguồn quét.' };
 }
 
 interface RunnerResult {

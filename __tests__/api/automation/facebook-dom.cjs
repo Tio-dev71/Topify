@@ -1,7 +1,8 @@
 // Offline integration test. Run with node __tests__/api/automation/facebook-dom.cjs
 const assert = require('node:assert/strict');
 const { chromium } = require('../../../electron-app/node_modules/playwright');
-const { extractPostsFromLoadedPage, emptyScanResult } = require('../../../electron-app/automation-runner');
+const { activeBrowsers } = require('../../../electron-app/playwright-runner');
+const { scanFacebookPostsLocal, extractPostsFromLoadedPage, emptyScanResult } = require('../../../electron-app/automation-runner');
 const { countVisibleComments } = require('../../../electron-app/automation-actions');
 
 async function main() {
@@ -32,6 +33,37 @@ async function main() {
     assert.equal(result.unknownTimeCount, 1);
     assert.equal(emptyScanResult({ ...result, posts: [] }, 48, 'fixture').success, false);
     assert.equal(emptyScanResult({ filteredOutOldCount: 1 }, 48, 'fixture').noRecentPosts, true);
+    // Route every request to fixtures. Fail immediately if a public browser is opened.
+    const session = await browser.newContext({ offline: true });
+    await session.addCookies([{ name: 'c_user', value: '1', domain: '.facebook.com', path: '/' }]);
+    const visits = [];
+    await session.route('**/*', route => {
+      visits.push(route.request().url());
+      const target = route.request().url().split('?')[0];
+      return route.fulfill({ contentType: 'text/html; charset=utf-8', body: article(9, '10 giờ', 'Bài thử').replaceAll(base, target) });
+    });
+    activeBrowsers.set('fixture', session);
+    const launch = chromium.launch;
+    let anonymousLaunches = 0;
+    chromium.launch = async () => { anonymousLaunches++; throw new Error('unexpected public browser'); };
+    try {
+      const accounts = [{ profileId: 'fixture', status: 'LIVE' }];
+      for (const targetUrl of [base, 'facebook.com/SomePage']) {
+        const scan = await scanFacebookPostsLocal({ targetUrl, limit: 1, accounts });
+        assert.ok(scan.success, scan.error);
+        assert.equal(scan.source, 'local_playwright_auth');
+        assert.equal(scan.posts[0].id, '9');
+        assert.equal(session.pages().length, 0);
+      }
+      assert.equal((await scanFacebookPostsLocal({ targetUrl: 'https://example.org', accounts })).success, false);
+      assert.equal(anonymousLaunches, 0);
+      assert.ok(visits.some(url => url.includes('/SomePage/')));
+      assert.ok(visits.some(url => url.includes('/groups/1/')));
+    } finally {
+      chromium.launch = launch;
+      activeBrowsers.delete('fixture');
+      await session.close();
+    }
     const text = 'Đây là bình luận thử';
     await page.setContent(`<div role="main"><div contenteditable="true"></div></div>`);
     assert.equal(await page.evaluate(countVisibleComments, text), 0);

@@ -43,6 +43,7 @@ interface FbAccount {
   uid?: string | null;
   status: string;
   profileId?: string;
+  proxy?: unknown;
 }
 
 interface TaskItem {
@@ -75,6 +76,7 @@ export interface PageSchedule {
   pendingReviewPostUrls?: string[];
   status: 'IDLE' | 'RUNNING' | 'QUEUED' | 'PAUSED';
   statusMessage?: string;
+  apiCallsToday?: number;
   createdAt?: string;
   updatedAt?: string;
 }
@@ -97,6 +99,7 @@ export function FacebookPostAutomationTab() {
 
   // Shared Data States
   const [tasks, setTasks] = useState<TaskItem[]>([]);
+  const [apiUsage, setApiUsage] = useState<{ used: number; limit: number } | null>(null);
   const [schedules, setSchedules] = useState<PageSchedule[]>([]);
   const [accounts, setAccounts] = useState<FbAccount[]>([]);
   const [walletBalance, setWalletBalance] = useState<number>(2500000);
@@ -260,6 +263,7 @@ export function FacebookPostAutomationTab() {
       const res = await api.get('/automation/facebook-posts');
       if (res.data?.success) {
         setTasks(res.data.tasks || []);
+        setApiUsage(res.data.facebookApiUsage ?? null);
         if (Array.isArray(res.data.schedules)) {
           setSchedules(res.data.schedules);
         }
@@ -305,11 +309,10 @@ export function FacebookPostAutomationTab() {
     const server = async () => (await api.post('/automation/facebook-posts', {
       action: 'scan', ...params,
     }, { timeout: 60000 })).data;
-    const desktop = local && (() => local({ ...params, accounts, skipUrls: skip, ...getElectronAuthContext() }));
-    const sources = desktop
-      ? (targetUrl.includes('/groups/') ? [desktop, server] : [server, desktop])
-      : [server];
-    return scanSources(sources, skip);
+    const desktop = local && (() => local({
+      ...params, accounts: accounts.map(({ id, uid, profileId, status, proxy }) => ({ id, uid, profileId, status, proxy })),
+    }));
+    return scanSources(desktop ? [desktop, server] : [server], skip);
   };
 
   // ========================================================
@@ -1055,8 +1058,14 @@ export function FacebookPostAutomationTab() {
                   Danh Sách Fanpage Lên Lịch Quét & Chạy Tự Động
                 </h3>
                 <p className="text-xs text-gray-500 mt-0.5">
-                  Mỗi Page tự chạy theo chu kỳ hẹn trước (15p, 20p...), chỉ quét &amp; tương tác bài viết trong vòng <strong>48h</strong> gần nhất. Tự động xếp hàng khi có page khác đang chạy để đảm bảo 0% xung đột.
+                  Quét trên máy trước. Chỉ xét bài trong <strong>48 giờ</strong> chưa xử lý và không chờ kiểm tra.
                 </p>
+                {apiUsage && (
+                  <p className="text-xs text-gray-600 mt-1">
+                    RapidAPI toàn hệ thống hôm nay <strong>{apiUsage.used}/{apiUsage.limit} lượt</strong>
+                    {' · '}Đặt lại lúc 0h giờ Việt Nam. Bao gồm tra ID, phân trang và lần gọi lỗi.
+                  </p>
+                )}
               </div>
 
               <div className="flex items-center gap-2 flex-wrap">
@@ -1146,6 +1155,9 @@ export function FacebookPostAutomationTab() {
                             <div className="text-[11px] text-gray-500 font-mono truncate max-w-[240px]">
                               {sched.pageUrl}
                             </div>
+                            {sched.apiCallsToday != null && (
+                              <div className="text-[11px] text-gray-600 mt-1">RapidAPI hôm nay · {sched.apiCallsToday} lượt</div>
+                            )}
                           </td>
 
                           <td className="px-4 py-3.5">

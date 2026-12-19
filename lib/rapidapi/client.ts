@@ -1,3 +1,4 @@
+import { facebookTarget, reserveFacebookCall, FacebookBudgetError } from './facebook-budget';
 import axios from 'axios';
 import https from 'https';
 import dns from 'dns';
@@ -53,121 +54,105 @@ const facebook = facebookKeyPool(
   process.env.FACEBOOK_RAPIDAPI_STATE_DIR
 );
 
-export const getFacebookPageInfo = (url: string) =>
-  facebook(rapidApiClient, '/page/details', { url });
+// Keep successful public lookups in this process and coalesce simultaneous scans.
+// Private browser results never enter this cache.
+const entries = new Map<string, { expires: number; pending: Promise<any> }>();
+function cached(key: string, ttl: number, fetch: () => Promise<any>, usable: (value: any) => boolean) {
+  const hit = entries.get(key);
+  if (hit && hit.expires > Date.now()) return hit.pending;
+  if (hit) entries.delete(key);
+  if (entries.size >= 100) entries.delete(entries.keys().next().value!);
+  const pending = fetch();
+  const entry = { expires: Infinity, pending };
+  entries.set(key, entry);
+  const discard = () => { if (entries.get(key) === entry) entries.delete(key); };
+  pending.then(value => {
+    if (usable(value)) entry.expires = Date.now() + ttl;
+    else discard();
+  }, discard);
+  return pending;
+}
 
-export const getFacebookGroupDetails = (url: string) =>
-  facebook(rapidApiClient, '/group/details', { url });
+const pageId = (info: any) => info?.results?.page_id || info?.results?.id;
+const groupId = (info: any) => info?.group_details?.id;
+const itemsOf = (data: any) => data?.results || data?.posts || data?.data || [];
 
-export const getFacebookPagePosts = async (pageUrlOrId: string, cursor?: string) => {
-  let page_id = pageUrlOrId;
-  if (/facebook\.com|fb\.com|fb\.watch|^http/i.test(pageUrlOrId)) {
-    const info = await getFacebookPageInfo(pageUrlOrId);
-    page_id = info?.results?.page_id || info?.results?.id || page_id;
+type Workspace = string | null | undefined;
+function details(url: string, group: boolean, workspace?: Workspace) {
+  const path = group ? '/group/details' : '/page/details';
+  return cached(JSON.stringify([workspace, path, facebookTarget(url)]), 86400000,
+    () => facebook(rapidApiClient, path, { url }, () => reserveFacebookCall(url, workspace)),
+    info => Boolean(group ? groupId(info) : pageId(info)));
+}
+
+export const getFacebookPageInfo = (url: string, workspace?: Workspace) => details(url, false, workspace);
+export const getFacebookGroupDetails = (url: string, workspace?: Workspace) => details(url, true, workspace);
+
+async function posts(target: string, group: boolean, cursor?: string, workspace?: Workspace) {
+  const path = group ? '/group/posts' : '/page/posts';
+  const slug = facebookTarget(target).replace(/^groups\//, '');
+  let id = slug;
+  if (!/^\d+$/.test(slug) && /facebook\.com|fb\.com|fb\.watch|^http/i.test(target)) {
+    const info = await details(target, group, workspace);
+    id = String((group ? groupId(info) : pageId(info)) || '');
+    if (!id) throw new FacebookApiError(502);
   }
-  const params: Record<string, string> = { page_id };
+  const params: Record<string, string> = { [group ? 'group_id' : 'page_id']: id };
   if (cursor) params.cursor = cursor;
-  return facebook(rapidApiClient, '/page/posts', params);
-};
+  return cached(JSON.stringify([workspace, path, id, cursor]), 10 * 60000,
+    () => facebook(rapidApiClient, path, params, () => reserveFacebookCall(target, workspace)),
+    data => Array.isArray(itemsOf(data)) && itemsOf(data).length > 0);
+}
 
-export const getFacebookGroupPosts = async (groupUrlOrId: string, cursor?: string) => {
-  const slug = groupUrlOrId.match(/groups\/([^/?#]+)/)?.[1];
-  let group_id = slug || groupUrlOrId;
-  if (slug && !/^\d+$/.test(slug)) {
-    const details = await getFacebookGroupDetails(groupUrlOrId);
-    group_id = details?.group_details?.id || slug;
-  }
-  const params: Record<string, string> = { group_id };
-  if (cursor) params.cursor = cursor;
-  return facebook(rapidApiClient, '/group/posts', params);
-};
+export const getFacebookPagePosts = (target: string, cursor?: string, workspace?: Workspace) =>
+  posts(target, false, cursor, workspace);
+export const getFacebookGroupPosts = (target: string, cursor?: string, workspace?: Workspace) =>
+  posts(target, true, cursor, workspace);
 
 export interface DeepScanOptions {
   maxPages?: number;
   minPosts?: number;
   stopBeforeDate?: Date;
+  workspaceId?: Workspace;
 }
 
 export const getFacebookDeepPosts = async (targetUrlOrId: string, options: DeepScanOptions = {}) => {
-  const maxPages = options.maxPages || 12;
-  const minPosts = options.minPosts || 20;
-  const stopBeforeDate = options.stopBeforeDate;
-
-  const isGroup = targetUrlOrId.includes('/groups/');
+  const { maxPages = 12, minPosts = 20, stopBeforeDate, workspaceId } = options;
+  const group = targetUrlOrId.includes('/groups/');
   const allPosts: any[] = [];
-  let cursor: string | undefined = undefined;
-  let pageNum = 0;
-  let rateLimited = false;
-
-  // Pre-resolve page_id or group_id once to avoid resolving on every page iteration
-  let resolvedId = targetUrlOrId;
-  if (isGroup) {
-    const groupMatch = targetUrlOrId.match(/groups\/([^/?#]+)/);
-    if (groupMatch) {
-      const extracted = groupMatch[1];
-      if (/^\d+$/.test(extracted)) {
-        resolvedId = extracted;
-      } else {
-        try {
-          const details = await getFacebookGroupDetails(targetUrlOrId);
-          resolvedId = details?.group_details?.id || extracted;
-        } catch {
-          resolvedId = extracted;
-        }
-      }
-    }
-  } else if (targetUrlOrId.includes('facebook.com') || targetUrlOrId.includes('fb.com') || targetUrlOrId.includes('fb.watch') || targetUrlOrId.startsWith('http')) {
+  const seen = new Set<string>();
+  let cursor: string | undefined;
+  let pagesScanned = 0;
+  while (pagesScanned < maxPages) {
     try {
-      const info = await getFacebookPageInfo(targetUrlOrId);
-      resolvedId = info?.results?.page_id || info?.results?.id || resolvedId;
-    } catch {
-      // keep original
-    }
-  }
-
-  while (pageNum < maxPages) {
-    pageNum++;
-    try {
-      const resData: any = isGroup 
-        ? await getFacebookGroupPosts(resolvedId, cursor)
-        : await getFacebookPagePosts(resolvedId, cursor);
-
-      const items: any[] = resData?.results || resData?.posts || resData?.data || [];
-      if (items.length === 0) break;
-
+      const data = await posts(targetUrlOrId, group, cursor, workspaceId);
+      pagesScanned++;
+      const items = itemsOf(data);
+      if (!Array.isArray(items) || !items.length) break;
       allPosts.push(...items);
-      cursor = resData?.cursor || undefined;
-
-      const lastItem = items[items.length - 1];
-      const ts = lastItem.timestamp || lastItem.created_time || lastItem.time;
-      let lastDate: Date | null = null;
-      if (ts) {
-        lastDate = typeof ts === 'number' || /^\d+$/.test(String(ts))
-          ? new Date(parseInt(String(ts), 10) * 1000)
-          : new Date(ts);
+      cursor = data?.cursor || undefined;
+      if (!cursor || seen.has(cursor)) break;
+      seen.add(cursor);
+      if (allPosts.length >= minPosts) {
+        if (!stopBeforeDate) break;
+        const last = items[items.length - 1];
+        const ts = last?.timestamp || last?.created_time || last?.time;
+        const date = /^\d+$/.test(String(ts)) ? new Date(Number(ts) * 1000) : new Date(ts);
+        if (date < stopBeforeDate) break;
       }
-
-      // Check if we have passed the stopBeforeDate AND collected enough minPosts
-      if (stopBeforeDate && lastDate && !isNaN(lastDate.getTime()) && lastDate < stopBeforeDate) {
-        if (allPosts.length >= minPosts) {
-          break;
-        }
+    } catch (err) {
+      if (err instanceof FacebookBudgetError) {
+        return { posts: allPosts, pagesScanned, budgetError: err.reason, retryAt: err.retryAt };
       }
-
-      if (!cursor) {
-        break;
+      if (err instanceof FacebookApiError && err.status === 429) {
+        return { posts: allPosts, pagesScanned, rateLimited: true, retryAt: err.retryAt };
       }
-    } catch (pageErr) {
-      const status = pageErr instanceof FacebookApiError ? pageErr.status : undefined;
-      rateLimited = status === 429;
-      console.warn(`[getFacebookDeepPosts] Page ${pageNum} error:`, status || 'request failed');
+      console.warn('[getFacebookDeepPosts]', err instanceof FacebookApiError ? err.status : 'request failed');
       break;
     }
   }
-
-  return { posts: allPosts, pagesScanned: pageNum, ...(rateLimited ? { rateLimited } : {}) };
+  return { posts: allPosts, pagesScanned };
 };
-
 
 // 2. Tiktok Scraper
 export const getTiktokUserInfo = async (username: string) => {

@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { auth } from '@/lib/auth';
 import { recordAuditLog } from '@/lib/audit-log';
-import { getFacebookDeepPosts, getFacebookPageInfo } from '@/lib/rapidapi/client';
+import { facebookUsage } from '@/lib/rapidapi/facebook-budget';
 import { getVTV24CanonicalPosts, getTodayDynamicPosts } from '@/app/api/competitors/posts/sync/route';
 import { scrapeFacebookPostsUnified } from '@/lib/facebook-scraper';
 import { DEFAULT_MAX_POST_AGE_HOURS, isPostWithinMaxAge } from '@/lib/facebook-post-time';
@@ -117,12 +117,14 @@ export async function GET(req: NextRequest) {
       orderBy: { createdAt: 'desc' },
     });
 
+    const usage = facebookUsage();
     const schedules = rawSchedules.map(s => {
       const cfg = (s.config as any) || {};
       return {
         id: s.id,
         name: s.name,
         pageUrl: cfg.pageUrl || '',
+        apiCallsToday: usage?.forTarget(String(cfg.pageUrl || ''), s.workspaceId || userWorkspaceId),
         pageName: cfg.pageName || s.name,
         intervalMinutes: Number(cfg.intervalMinutes) || 15,
         accountsPerRun: Number(cfg.accountsPerRun) || 20,
@@ -166,6 +168,7 @@ export async function GET(req: NextRequest) {
       },
       tasks,
       schedules,
+      facebookApiUsage: usage?.total ?? null,
       recentPosts: recentDbPosts,
     });
   } catch (error: any) {
@@ -214,10 +217,26 @@ export async function POST(req: NextRequest) {
       });
 
       if (scrapeResult.posts.length === 0) {
+        if (scrapeResult.budgetError === 'storage') {
+          return NextResponse.json({
+            code: 'FACEBOOK_USAGE_UNAVAILABLE',
+            error: 'Tạm dừng RapidAPI vì không ghi được bộ đếm lượt gọi.',
+          }, { status: 503 });
+        }
+        const retryAt = scrapeResult.retryAt;
+        const retry = retryAt ? ' Có thể thử lại từ ' + new Date(retryAt).toLocaleString('vi-VN', {
+          timeZone: 'Asia/Ho_Chi_Minh', dateStyle: 'short', timeStyle: 'short',
+        }) + ' (giờ Việt Nam).' : '';
+        if (scrapeResult.budgetError === 'daily') {
+          return NextResponse.json({
+            code: 'FACEBOOK_DAILY_BUDGET', retryAt,
+            error: 'Đã đạt giới hạn RapidAPI trong ngày của Topify.' + retry,
+          }, { status: 429 });
+        }
         if (scrapeResult.rateLimited) {
           return NextResponse.json({
-            code: 'FACEBOOK_SCAN_LIMIT',
-            error: 'Nguồn quét dự phòng RapidAPI đang bị giới hạn lượt gọi (429).',
+            code: 'FACEBOOK_SCAN_LIMIT', retryAt,
+            error: 'RapidAPI đang giới hạn lượt gọi (429).' + retry,
           }, { status: 429 });
         }
         if (scrapeResult.unknownTimeCount) {

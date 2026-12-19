@@ -5,7 +5,7 @@ import { PrismaClient } from '@prisma/client';
 import { encryptToken, decryptToken } from '../crypto';
 import { getPublisher } from '../publishers';
 import { scheduleTokenMonitor, scheduleKeywordScraper, enqueuePublish } from './index';
-import { getKeywordInsights, getFacebookPagePosts, getRealTimeNews } from '../rapidapi/client';
+import { getKeywordInsights, getFacebookGroupPosts, getFacebookPagePosts, getRealTimeNews } from '../rapidapi/client';
 
 const prisma = new PrismaClient();
 
@@ -248,7 +248,9 @@ async function processKeywordScraperJob(_job: Job) {
     for (const page of competitorPages) {
       try {
         console.log(`  -> Quét Fanpage: ${page.name || page.url}`);
-        const rawPosts = await getFacebookPagePosts(page.url);
+        if (!/(^|[./])(?:facebook|fb)\.com\//i.test(page.url)) continue;
+        const fetchPosts = page.url.includes('/groups/') ? getFacebookGroupPosts : getFacebookPagePosts;
+        const rawPosts = await fetchPosts(page.url, undefined, page.workspaceId);
         const posts = rawPosts?.results || rawPosts?.data || rawPosts?.posts || [];
 
         for (const item of posts.slice(0, 10)) {
@@ -267,11 +269,11 @@ async function processKeywordScraperJob(_job: Job) {
           const commentsCount = parseInt(item.comments || item.comments_count || '0', 10);
           const sharesCount = parseInt(item.shares || item.reshare_count || '0', 10);
 
-          let postedAtDate = new Date();
-          let ts = item.created_time || item.time || item.timestamp;
+          let postedAtDate: Date | null = null;
+          const ts = item.created_time || item.time || item.timestamp;
           if (ts) {
             if (typeof ts === 'number' || (typeof ts === 'string' && /^\d+$/.test(ts))) {
-              postedAtDate = new Date(parseInt(String(ts), 10) * 1000);
+              postedAtDate = new Date(Number(ts) * (String(ts).length >= 13 ? 1 : 1000));
             } else {
               postedAtDate = new Date(ts);
             }
@@ -301,7 +303,7 @@ async function processKeywordScraperJob(_job: Job) {
                 likesCount: isNaN(likesCount) ? 0 : likesCount,
                 commentsCount: isNaN(commentsCount) ? 0 : commentsCount,
                 sharesCount: isNaN(sharesCount) ? 0 : sharesCount,
-                postedAt: postedAtDate,
+                postedAt: postedAtDate && Number.isFinite(postedAtDate.getTime()) ? postedAtDate : null,
               }
             });
           }

@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import {
   scanSources, scheduleResult, scheduleScanLimit,
@@ -22,15 +25,30 @@ describe('scheduled Facebook scans', () => {
     expect(fallback).not.toHaveBeenCalled();
   });
 
-  it('tries another source when only old, unknown or handled posts are returned', async () => {
+  it('uses another source only when there is no usable read', async () => {
     const fresh = post(4);
     for (const first of [
-      { success: true, posts: [], noRecentPosts: true },
-      { success: true, posts: [post(1), post(2, 49), { ...post(3), postedAtKnown: false }] },
+      { success: true, posts: [] },
+      { success: true, posts: [{ ...post(3), postedAtKnown: false }] },
+      { success: true, posts: [post(4, -10)] },
       { success: false, error: 'HTTP 429' },
     ]) {
       const result = await scanSources([async () => first, async () => ({ success: true, posts: [fresh] })], [post(1).url]);
       expect(result.posts).toEqual([fresh]);
+    }
+  });
+
+  it('ends the cycle on handled or old posts without billing a fallback', async () => {
+    const fallback = vi.fn();
+    for (const first of [
+      { success: true, posts: [], noRecentPosts: true },
+      { success: true, posts: [post(2, 49)] },
+      { success: true, posts: [post(1), post(2, 49), { ...post(3), postedAtKnown: false }] },
+    ]) {
+      const result = await scanSources([async () => first, fallback], [post(1).url]);
+      expect(result.success).toBe(true);
+      expect(result.posts).toEqual([]);
+      expect(fallback).not.toHaveBeenCalled();
     }
   });
 
@@ -66,7 +84,9 @@ describe('scheduled Facebook scans', () => {
 
   it('propagates a group posts 429 without logging request headers', async () => {
     vi.stubEnv('FACEBOOK_RAPIDAPI_KEYS', 'test-only');
-    vi.stubEnv('FACEBOOK_RAPIDAPI_STATE_DIR', '');
+    const dir = mkdtempSync(join(tmpdir(), 'topify-schedule-'));
+    vi.stubEnv('FACEBOOK_RAPIDAPI_STATE_DIR', dir);
+    vi.stubEnv('FACEBOOK_RAPIDAPI_DAILY_LIMIT', '18');
     const { getFacebookDeepPosts, rapidApiClient } = await import('@/lib/rapidapi/client');
     const get = vi.spyOn(rapidApiClient, 'get').mockRejectedValue({ isAxiosError: true, response: { status: 429 }, headers: { secret: 'redact' } });
     const error = vi.spyOn(console, 'error').mockImplementation(() => {});
@@ -77,6 +97,7 @@ describe('scheduled Facebook scans', () => {
       expect(JSON.stringify([error.mock.calls, warn.mock.calls])).not.toContain('redact');
     } finally {
       vi.unstubAllEnvs();
+      rmSync(dir, { recursive: true });
       get.mockRestore();
       error.mockRestore();
       warn.mockRestore();
