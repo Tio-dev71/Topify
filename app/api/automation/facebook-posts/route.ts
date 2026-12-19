@@ -247,7 +247,8 @@ export async function POST(req: NextRequest) {
         }
         if (scrapeResult.unknownTimeCount) {
           return NextResponse.json({
-            error: `Không xác định được giờ đăng của ${scrapeResult.unknownTimeCount} bài. Đã bỏ qua để giữ giới hạn ${resolvedMaxAgeHours}h.`,
+            code: 'FACEBOOK_UNKNOWN_POST_TIME', unknownTimeCount: scrapeResult.unknownTimeCount,
+            error: `Máy chủ đã bỏ qua ${scrapeResult.unknownTimeCount} bài vì chưa xác định được giờ đăng trong ${resolvedMaxAgeHours}h gần nhất.`,
           }, { status: 422 });
         }
         if (scrapeResult.noRecentPosts && resolvedMaxAgeHours > 0) {

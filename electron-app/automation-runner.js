@@ -6,7 +6,6 @@ const {
   activeBrowsers,
   prepareProxyForBrowser,
   isNetworkOrProxyFailure,
-  cleanStaleLockFiles,
   dismissFacebookPopups,
   buildPlaywrightLaunchOptions,
 } = require('./playwright-runner');
@@ -152,7 +151,6 @@ async function runAutomationStub(profileId, actionType, config, accountData, aut
     };
 
     if (!browser) {
-      cleanStaleLockFiles(userDataDir);
 
       let currentProxyToUse = accountData?.proxy || null;
       let launchOpts = await buildLaunchOptions(currentProxyToUse);
@@ -167,7 +165,6 @@ async function runAutomationStub(profileId, actionType, config, accountData, aut
         }
         if (currentProxyToUse) {
           console.error('[Automation] Khởi động với proxy thất bại:', launchErr.message);
-          cleanStaleLockFiles(userDataDir);
           throw new Error('Không thể khởi động trình duyệt qua proxy.');
         } else {
           throw launchErr;
@@ -728,7 +725,7 @@ function emptyScanResult(res, hours, source) {
     return { ...base, success: true, noRecentPosts: true,
       message: `Chỉ đọc được ${res.filteredOutOldCount} bài ngoài khoảng ${hours}h.` };
   }
-  return { ...base, success: false, error: 'Không đọc được bài nào trên trang hoặc nhóm.' };
+  return { ...base, success: false, error: 'Trình duyệt chưa đọc được bài trên trang hoặc nhóm.' };
 }
 
 /**
@@ -766,6 +763,7 @@ async function scanFacebookPostsLocal({
   }).catch(err => ({ success: false, posts: [], error: err.healthError ? err.message : 'Không đọc được hồ sơ.' }));
   if (session?.success) return session;
   const result = await scanPublic(navUrl, limit, resolvedMaxAgeHours);
+  if (session?.unknownTimeCount && !result?.posts?.length) return session;
   return result || session || { success: false, posts: [], error: 'Không đọc được bài công khai hoặc phiên đăng nhập.' };
 }
 
@@ -824,7 +822,6 @@ async function scanProfile(chosenAcc, navUrl, limit, resolvedMaxAgeHours, auth) 
     if (!browser) {
       const userDataDir = path.join(os.homedir(), '.autopost', 'profiles', safeProfileId);
       const deviceProfile = getOrCreateDeviceProfile(safeProfileId, userDataDir);
-      cleanStaleLockFiles(userDataDir);
 
       let proxyOptions = null;
       let proxyCleanup = null;

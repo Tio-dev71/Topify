@@ -73,7 +73,12 @@ export async function scanSources(
     try {
       result = await source();
     } catch (err: any) {
-      errors.add(err?.response?.data?.error || 'Không kết nối được nguồn quét.');
+      const data = err?.response?.data;
+      if (data?.code === 'FACEBOOK_UNKNOWN_POST_TIME' && data.error) {
+        // A partial server read supersedes the less informative empty browser result.
+        return { success: false, posts: [], error: data.error };
+      }
+      errors.add(data?.error || 'Không kết nối được nguồn quét.');
       continue;
     }
     if (!result?.success) {

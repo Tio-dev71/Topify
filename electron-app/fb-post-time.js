@@ -258,7 +258,7 @@ function isPostWithinMaxAge(postedAt, maxAgeHours = DEFAULT_MAX_POST_AGE_HOURS, 
   if (!Number.isFinite(ts)) return false;
 
   const ageMs = nowMs - ts;
-  return ageMs <= maxAgeHours * 3600 * 1000;
+  return ageMs >= 0 && ageMs <= maxAgeHours * 3600 * 1000;
 }
 
 /**

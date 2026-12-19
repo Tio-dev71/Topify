@@ -112,3 +112,12 @@ it('shows skipped accounts without marking the post as processed', () => {
   expect(result.confirmed).toBe(false);
   expect(result.progress).toEqual({});
 });
+
+it('reports the specific server timestamp issue instead of saying no articles were found', async () => {
+  const error = 'Máy chủ đã bỏ qua 6 bài vì chưa xác định được giờ đăng trong 48h gần nhất.';
+  const result = await scanSources([
+    async () => ({ success: false, error: 'Không đọc được bài nào trên trang hoặc nhóm.' }),
+    async () => { throw { response: { data: { code: 'FACEBOOK_UNKNOWN_POST_TIME', error } } }; },
+  ]);
+  expect(result).toEqual({ success: false, posts: [], error });
+});

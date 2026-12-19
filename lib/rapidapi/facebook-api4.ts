@@ -12,6 +12,21 @@ export function api4Request(path: Endpoint, params: Record<string, string>) {
   return { path: '/get_facebook_' + kind + '_posts_details_from_id', params: query };
 }
 
+// API4 can put post metadata in details and the publication date in values.
+// Only consider the post itself. A comment or an attached post may be much newer.
+function publicationTime(post: any): string | number | undefined {
+  const sources = [post.values, post.details, post].filter(Boolean);
+  for (const key of ['publish_time', 'published_at', 'timestamp', 'post_timestamp', 'creation_time', 'created_time', 'created_at', 'post_time', 'post_date', 'time']) {
+    for (const source of sources) {
+      const value = source[key];
+      if (typeof value !== 'string' && typeof value !== 'number') continue;
+      const raw = String(value).trim();
+      if (/^(?:\d{10}|\d{13})$/.test(raw) && Number(raw) > 0) return typeof value === 'number' ? value : raw;
+      if (/^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}/.test(raw) && Number.isFinite(Date.parse(raw))) return raw;
+    }
+  }
+}
+
 export function api4Result(path: Endpoint, body: any) {
   const data = body?.data ?? body;
   if (path.endsWith('/details')) {
@@ -26,11 +41,10 @@ export function api4Result(path: Endpoint, body: any) {
     if (!/^[a-zA-Z0-9_-]+$/.test(id)) return [];
     const link = meta.post_link || meta.url;
     const url = typeof link === 'string' && /^https:\/\/(?:[a-z0-9-]+\.)*facebook\.com\//i.test(link) ? link : undefined;
-    const timestamp = meta.timestamp ?? meta.post_timestamp ?? meta.creation_time ?? meta.created_time
-      ?? meta.publish_time ?? meta.post_time ?? meta.post_date ?? meta.time ?? post.timestamp;
+    const timestamp = publicationTime(post);
     const content = post.content;
     const image = content?.images?.[0];
-    const text = content?.text ?? post.message ?? post.text;
+    const text = content?.text ?? post.values?.text ?? post.message ?? post.text;
     return [{
       id, post_id: id, url, timestamp,
       message: typeof text === 'string' ? text : '',

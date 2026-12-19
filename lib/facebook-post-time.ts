@@ -264,5 +264,5 @@ export function isPostWithinMaxAge(
   const ts = postedAt instanceof Date ? postedAt.getTime() : Date.parse(String(postedAt));
   if (!Number.isFinite(ts)) return false;
 
-  return nowMs - ts <= maxAgeHours * 3600 * 1000;
+  return ts <= nowMs && nowMs - ts <= maxAgeHours * 3600 * 1000;
 }

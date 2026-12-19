@@ -279,34 +279,6 @@ function parseCookies(cookieInput, defaultDomain = '.facebook.com') {
   return cookies;
 }
 
-function cleanStaleLockFiles(userDataDir) {
-  if (!fs.existsSync(userDataDir)) return;
-  const lockFiles = ['SingletonLock', 'SingletonCookie', 'SingletonSocket'];
-  const lockPath = path.join(userDataDir, 'SingletonLock');
-
-  let targetPid = null;
-  try {
-    const link = fs.readlinkSync(lockPath);
-    const match = link.match(/-?(\d+)$/);
-    if (match) targetPid = parseInt(match[1], 10);
-  } catch (e) { }
-
-  if (targetPid && targetPid !== process.pid) {
-    try {
-      process.kill(targetPid, 0); // Check if alive
-      console.log(`[LockCleaner] Dọn dẹp tiến trình Chrome cũ (PID: ${targetPid}) cho ${userDataDir}...`);
-      process.kill(targetPid, 'SIGKILL');
-    } catch (e) { }
-  }
-
-  for (const file of lockFiles) {
-    const p = path.join(userDataDir, file);
-    try {
-      fs.unlinkSync(p);
-    } catch (e) { }
-  }
-}
-
 async function safePageEvaluate(page, pageFunction, ...args) {
   try {
     return await page.evaluate(pageFunction, ...args);
@@ -630,6 +602,43 @@ async function cleanupExtraTabs(browser, mainPage) {
   } catch (e) { }
 }
 
+// Let Chrome arbitrate profile locking. Never unlink a lock or terminate its owner.
+async function launchFacebookProfile(profileId, proxy, { temporary = false } = {}) {
+  if (typeof profileId !== 'string' || !/^[a-zA-Z0-9_-]+$/.test(profileId)) {
+    throw Object.assign(new Error('Mã hồ sơ Chrome không hợp lệ.'), { healthError: true });
+  }
+  const userDataDir = path.join(os.homedir(), '.autopost', 'profiles', profileId);
+  if (temporary && !fs.existsSync(path.join(userDataDir, 'Default', 'Preferences'))) {
+    throw Object.assign(new Error('Máy này chưa có hồ sơ Chrome đã lưu cho tài khoản này. Hãy mở hồ sơ trong Topify trên máy đã đăng nhập.'), { healthError: true });
+  }
+  const device = getOrCreateDeviceProfile(profileId, userDataDir);
+  const { proxyOptions, cleanup } = await prepareProxyForBrowser(proxy, profileId);
+  let browser;
+  try {
+    const options = buildPlaywrightLaunchOptions(device, proxyOptions, { headless: temporary, viewport: null });
+    try {
+      browser = await chromium.launchPersistentContext(userDataDir, { ...options, channel: 'chrome' });
+    } catch (err) {
+      if (!/executable doesn't exist|distribution 'chrome' is not found|chrome .*not found at/i.test(err.message)) throw err;
+      browser = await chromium.launchPersistentContext(userDataDir, options);
+    }
+    browser.proxyConfigStr = proxy || '';
+    browser.manualSession = true;
+    browser.once('close', () => {
+      if (activeBrowsers.get(profileId) === browser) activeBrowsers.delete(profileId);
+      if (cleanup) cleanup().catch(() => {});
+    });
+    await injectDeviceFingerprint(browser, device);
+    // A temporary check is private to this invocation, never a manual window.
+    if (!temporary) activeBrowsers.set(profileId, browser);
+    return browser;
+  } catch (err) {
+    if (browser) await browser.close().catch(() => {});
+    else if (cleanup) await cleanup().catch(() => {});
+    throw Object.assign(new Error('Không mở được hồ sơ Chrome. Kiểm tra xem hồ sơ có đang được dùng ở cửa sổ khác hay không, rồi thử lại.'), { healthError: true });
+  }
+}
+
 async function runPlaywrightLogin(accountData) {
   const { id, uid, profileId, proxy } = accountData;
   const safeProfileId = profileId || (uid ? `profile_${String(uid).replace(/[^a-zA-Z0-9]/g, '')}` : `profile_${id || Date.now()}`);
@@ -659,84 +668,7 @@ async function runPlaywrightLogin(accountData) {
       }
     }
 
-    const userDataDir = path.join(os.homedir(), '.autopost', 'profiles', safeProfileId);
-
-    // Lấy hoặc tạo cấu hình thiết bị phần cứng & hệ điều hành giả lập riêng biệt cho nick này
-    const deviceProfile = getOrCreateDeviceProfile(safeProfileId, userDataDir);
-    console.log(`[Playwright] Profile [${safeProfileId}] áp dụng cấu hình máy: ${deviceProfile.name}`);
-
-    let currentProxyCleanup = null;
-
-    const buildLaunchOptions = async (proxyString) => {
-      let proxyOptions = null;
-      if (proxyString) {
-        const { proxyOptions: resolvedProxy, cleanup } = await prepareProxyForBrowser(proxyString, safeProfileId);
-        if (resolvedProxy) {
-          proxyOptions = resolvedProxy;
-          currentProxyCleanup = cleanup;
-        }
-      }
-
-      return buildPlaywrightLaunchOptions(deviceProfile, proxyOptions, { headless: false, viewport: null });
-    };
-
-    const launchBrowserInstance = async (opts) => {
-      try {
-        return await chromium.launchPersistentContext(userDataDir, { ...opts, channel: 'chrome' });
-      } catch (err) {
-        console.log('[Playwright] Không tìm thấy Chrome, sử dụng Chromium mặc định...');
-        const fallbackOpts = { ...opts };
-        delete fallbackOpts.channel;
-        return await chromium.launchPersistentContext(userDataDir, fallbackOpts);
-      }
-    };
-
-    if (!browser) {
-      cleanStaleLockFiles(userDataDir);
-
-      let currentProxyToUse = proxy || null;
-      let launchOpts = await buildLaunchOptions(currentProxyToUse);
-
-      try {
-        browser = await launchBrowserInstance(launchOpts);
-        browser._proxyCleanup = currentProxyCleanup;
-      } catch (launchErr) {
-        if (currentProxyCleanup) {
-          await currentProxyCleanup().catch(() => { });
-          currentProxyCleanup = null;
-        }
-        if (currentProxyToUse) {
-          console.error('[Playwright] Khởi động với proxy thất bại:', launchErr.message);
-          cleanStaleLockFiles(userDataDir);
-          throw new Error('Không thể khởi động trình duyệt qua proxy.');
-        } else {
-          throw launchErr;
-        }
-      }
-
-      browser.proxyConfigStr = currentProxyToUse || '';
-
-      // Tiêm toàn diện fingerprint phần cứng: CPU cores, RAM, GPU WebGL, Screen, Client Hints, WebDriver
-      await injectDeviceFingerprint(browser, deviceProfile);
-
-      browser.on('page', async (newPage) => {
-        try {
-          await newPage.waitForLoadState('domcontentloaded').catch(() => { });
-          if (newPage.url() === 'about:blank' && browser.pages().length > 1) {
-            await newPage.close().catch(() => { });
-          }
-        } catch (e) { }
-      });
-
-      browser.on('close', async () => {
-        if (browser._proxyCleanup) {
-          await browser._proxyCleanup().catch(() => { });
-        }
-        activeBrowsers.delete(safeProfileId);
-      });
-      browser.manualSession = true;
-      activeBrowsers.set(safeProfileId, browser);
-    }
+    if (!browser) browser = await launchFacebookProfile(safeProfileId, proxy);
 
     // Login Flow
     let pages = browser.pages();
@@ -750,6 +682,7 @@ async function runPlaywrightLogin(accountData) {
     if (!response?.ok()) throw new Error('Không tải được Facebook.');
     return { success: true, manualOnly: true };
   } catch (error) {
+    if (error.healthError) throw error;
     throw new Error(isNetworkOrProxyFailure(error)
       ? 'Không kết nối được Facebook. Kiểm tra mạng hoặc proxy.'
       : 'Không mở được hồ sơ Facebook. Hãy kiểm tra trình duyệt và proxy.');
@@ -824,7 +757,7 @@ module.exports = {
   latestScreenshots,
   generateTOTP,
   parseCookies,
-  cleanStaleLockFiles,
+  launchFacebookProfile,
   dismissFacebookPopups,
   checkFacebookLoggedIn,
   waitAndCheckFacebookLoggedIn,

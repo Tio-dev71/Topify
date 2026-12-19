@@ -148,6 +148,28 @@ async function verifySession(browser, page, account) {
   return identity(browser, account);
 }
 
+async function checkSavedSession(account) {
+  const { activeBrowsers, launchFacebookProfile } = require('./playwright-runner');
+  const existing = activeBrowsers.get(account.profileId);
+  if (existing && (existing.proxyConfigStr || '') !== (account.proxy || '')) {
+    throw failure('Proxy của cửa sổ đang mở khác cấu hình hồ sơ. Hãy đóng cửa sổ đó rồi kiểm tra lại.');
+  }
+  const browser = existing || await launchFacebookProfile(account.profileId, account.proxy, { temporary: true });
+  let page;
+  try {
+    // Never navigate or close the user's tab, even when it contains a login form.
+    page = await browser.newPage();
+    const cookies = await verifySession(browser, page, account);
+    return { cookies, windowOpen: Boolean(existing) };
+  } catch (err) {
+    if (err.healthError) throw err;
+    throw failure('Chưa kiểm tra được phiên. Hãy kiểm tra cửa sổ Chrome, mạng hoặc proxy rồi thử lại.');
+  } finally {
+    if (!existing) await browser.close().catch(() => {});
+    else if (page) await page.close().catch(() => {});
+  }
+}
+
 async function manualSession(account) {
   const { activeBrowsers, runPlaywrightLogin } = require('./playwright-runner');
   return exclusive(account.profileId, async () => {
@@ -160,17 +182,12 @@ async function manualSession(account) {
         if (page) await checkGate(page);
         return result;
       }
-      const browser = activeBrowsers.get(account.profileId);
-      if (!browser || browser.proxyConfigStr !== (account.proxy || '')) throw failure('Hãy mở Facebook từ hồ sơ này và hoàn tất đăng nhập trước.');
-      const page = await browser.newPage();
-      try {
-        const cookies = await verifySession(browser, page, account);
-        const cookie = cookies.map(c => c.name + '=' + c.value).join('; ');
-        const data = await request('login', { id: account.id, status: 'LIVE', cookie, verifiedAtVersion: snapshot.updatedAt }, account);
-        if (data.status !== 'LIVE') throw failure('Chưa xác nhận được trạng thái trên máy chủ.');
-        clearHold(account.id);
-        return { success: true, sessionVerified: true };
-      } finally { await page.close().catch(() => {}); }
+      const { cookies, windowOpen } = await checkSavedSession(account);
+      const cookie = cookies.map(c => c.name + '=' + c.value).join('; ');
+      const data = await request('login', { id: account.id, status: 'LIVE', cookie, verifiedAtVersion: snapshot.updatedAt }, account);
+      if (data.status !== 'LIVE') throw failure('Chưa xác nhận được trạng thái trên máy chủ.');
+      clearHold(account.id);
+      return { success: true, sessionVerified: true, windowOpen };
     } catch (err) {
       if (err.accountStatus && snapshot.status !== 'DEAD' && snapshot.status !== 'CHECKPOINT') await reportHold(account, err.accountStatus, account);
       throw err;

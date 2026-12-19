@@ -634,7 +634,7 @@ export async function scrapeFacebookPostsUnified(
               typeof rawDate === 'number' || /^\d+$/.test(String(rawDate))
                 ? new Date(parseInt(String(rawDate), 10) * (String(rawDate).length >= 13 ? 1 : 1000))
                 : new Date(rawDate);
-            if (!Number.isNaN(candidate.getTime())) {
+            if (Number.isFinite(candidate.getTime()) && candidate.getTime() <= Date.now()) {
               postedAtDate = candidate;
             }
           }

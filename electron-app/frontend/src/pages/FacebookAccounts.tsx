@@ -160,9 +160,11 @@ export default function FacebookAccounts() {
     try {
       const { profileId, uid, proxy } = account;
       const result = await run({ id, profileId, uid, proxy, verifyOnly, batch, ...getElectronAuthContext() });
-      if (result.sessionVerified) toast.success('Đã xác nhận đúng phiên Facebook. Tài khoản đang LIVE. Hãy đóng cửa sổ Facebook để lịch có thể chạy.');
+      if (result.sessionVerified) toast.success(result.windowOpen
+        ? 'Đã xác nhận đúng phiên Facebook. Hãy đóng cửa sổ Facebook để lịch có thể chạy.'
+        : 'Đã xác nhận phiên đã lưu. Tài khoản đang LIVE.');
       else if (!result.success) toast.warning(result.error || 'Chưa xác minh được tài khoản.');
-      else if (!batch) toast.info('Hoàn tất đăng nhập trên Facebook rồi bấm Kiểm tra phiên trong Topify.');
+      else if (!batch) toast.info('Đã mở hồ sơ Facebook. Bấm Kiểm tra phiên để xác nhận trạng thái.');
     } catch {
       toast.error('Không thể kiểm tra trình duyệt.');
     } finally {

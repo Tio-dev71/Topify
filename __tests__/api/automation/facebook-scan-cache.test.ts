@@ -1,6 +1,8 @@
 // @vitest-environment node
 import { describe, expect, it, vi } from 'vitest';
 import prisma from '@/lib/db';
+import { api4Result } from '@/lib/rapidapi/facebook-api4';
+import { getFacebookDeepPosts } from '@/lib/rapidapi/client';
 import { scrapeFacebookPostsUnified } from '@/lib/facebook-scraper';
 
 vi.mock('@/lib/db', () => ({
@@ -17,7 +19,7 @@ vi.mock('playwright', () => ({
   }) },
 }));
 vi.mock('@/lib/rapidapi/client', () => ({
-  getFacebookDeepPosts: async () => ({ posts: [], rateLimited: true }),
+  getFacebookDeepPosts: vi.fn(async () => ({ posts: [], rateLimited: true })),
 }));
 
 describe('Facebook 48h cache when live access fails', () => {
@@ -43,5 +45,34 @@ describe('Facebook 48h cache when live access fails', () => {
     const result = await scrapeFacebookPostsUnified(url, 10, 'ws', {maxAgeHours: 48});
     expect(result.source).toBe('database');
     expect(result.posts[0]).toMatchObject({ url: url + 'posts/888', postedAt: postedAt.toISOString() });
+  });
+});
+
+describe('API4 post times in the 48-hour scanner', () => {
+  it.each(['/group/posts', '/page/posts'] as const)('uses publication metadata for six %s results', async endpoint => {
+    const url = endpoint.startsWith('/group/') ? 'https://www.facebook.com/groups/123/' : 'https://www.facebook.com/example/';
+    const ago = (hours: number) => new Date(Date.now() - hours * 3600000).toISOString();
+    const recent = ago(10), old = ago(51);
+    const values = [
+      { publish_time: recent, created_time: old, text: 'Bài trong 48 giờ' },
+      { publish_time: old, created_time: recent },
+      { publish_time: '', created_time: recent },
+      { shared_post_details: { publish_time: recent } },
+      { publish_time: ago(-2) },
+      { publish_time: 'invalid' },
+    ];
+    const posts = values.map((v, i) => ({
+      details: { post_id: String(i + 1), post_link: url + 'posts/' + (i + 1) },
+      values: v, top_comments: [{ created_time: recent }],
+    }));
+    const normalized = api4Result(endpoint, { data: { posts } });
+    if (!normalized || !('results' in normalized) || !Array.isArray(normalized.results)) throw new Error('API4 mapping failed');
+    vi.mocked(getFacebookDeepPosts).mockResolvedValueOnce({ posts: normalized.results, pagesScanned: 2 });
+    vi.mocked(prisma.competitorPage.findFirst).mockResolvedValueOnce({ workspaceId: 'other' } as any);
+    const result = await scrapeFacebookPostsUnified(url, 10, 'ws', { maxAgeHours: 48 });
+    expect(result.posts.map(p => p.id)).toEqual(['1', '3']);
+    expect(result.posts[0]).toMatchObject({ content: 'Bài trong 48 giờ', postedAt: recent, postedAtKnown: true });
+    expect(result.filteredOutOldCount).toBe(1);
+    expect(result.unknownTimeCount).toBe(3);
   });
 });
