@@ -83,6 +83,7 @@ describe('scheduled Facebook scans', () => {
   });
 
   it('propagates a group posts 429 without logging request headers', async () => {
+    vi.stubEnv('FACEBOOK_API4_USE_FACEBOOK_KEYS', 'false');
     vi.stubEnv('FACEBOOK_RAPIDAPI_KEYS', 'test-only');
     const dir = mkdtempSync(join(tmpdir(), 'topify-schedule-'));
     vi.stubEnv('FACEBOOK_RAPIDAPI_STATE_DIR', dir);

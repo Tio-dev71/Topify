@@ -227,6 +227,12 @@ export async function POST(req: NextRequest) {
         const retry = retryAt ? ' Có thể thử lại từ ' + new Date(retryAt).toLocaleString('vi-VN', {
           timeZone: 'Asia/Ho_Chi_Minh', dateStyle: 'short', timeStyle: 'short',
         }) + ' (giờ Việt Nam).' : '';
+        if (scrapeResult.accessConflict) {
+          return NextResponse.json({
+            code: 'FACEBOOK_PROVIDER_CONFLICT', retryAt,
+            error: 'API4 báo xung đột truy cập (209). Topify đã tạm dừng nguồn này.' + retry,
+          }, { status: 503 });
+        }
         if (scrapeResult.budgetError === 'daily') {
           return NextResponse.json({
             code: 'FACEBOOK_DAILY_BUDGET', retryAt,

@@ -49,10 +49,33 @@ export const rapidApiClient = axios.create({
 });
 
 // A dedicated Facebook pool takes precedence over the legacy single key.
-const facebook = facebookKeyPool(
+const primary = facebookKeyPool(
   process.env.FACEBOOK_RAPIDAPI_KEYS?.trim() || RAPIDAPI_KEY,
   process.env.FACEBOOK_RAPIDAPI_STATE_DIR
 );
+
+const api4Keys = process.env.FACEBOOK_API4_USE_FACEBOOK_KEYS === 'true'
+  ? process.env.FACEBOOK_RAPIDAPI_KEYS?.trim() : undefined;
+const backup = api4Keys && facebookKeyPool(api4Keys, process.env.FACEBOOK_RAPIDAPI_STATE_DIR, 'api4');
+
+async function facebook(...args: Parameters<typeof primary>) {
+  const cursor = args[2].cursor;
+  if (backup && cursor?.startsWith('api4:')) return backup(...args);
+  try {
+    return await primary(...args);
+  } catch (error) {
+    // Never cross providers mid-pagination, on a local budget error or for access denials.
+    if (!backup || cursor || !(error instanceof FacebookApiError)
+      || (error.status !== 429 && error.status < 500)) throw error;
+    try {
+      return await backup(...args);
+    } catch (fallbackError) {
+      if (error.retryAt && fallbackError instanceof FacebookApiError && fallbackError.retryAt
+        && error.retryAt < fallbackError.retryAt) throw error;
+      throw fallbackError;
+    }
+  }
+}
 
 // Keep successful public lookups in this process and coalesce simultaneous scans.
 // Private browser results never enter this cache.
@@ -143,6 +166,9 @@ export const getFacebookDeepPosts = async (targetUrlOrId: string, options: DeepS
     } catch (err) {
       if (err instanceof FacebookBudgetError) {
         return { posts: allPosts, pagesScanned, budgetError: err.reason, retryAt: err.retryAt };
+      }
+      if (err instanceof FacebookApiError && err.status === 209) {
+        return { posts: allPosts, pagesScanned, accessConflict: true, retryAt: err.retryAt };
       }
       if (err instanceof FacebookApiError && err.status === 429) {
         return { posts: allPosts, pagesScanned, rateLimited: true, retryAt: err.retryAt };

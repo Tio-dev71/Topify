@@ -12,6 +12,7 @@ beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), 'topify-usage-'));
   vi.stubEnv('FACEBOOK_RAPIDAPI_STATE_DIR', dir);
   vi.stubEnv('FACEBOOK_RAPIDAPI_DAILY_LIMIT', '2');
+  vi.stubEnv('FACEBOOK_API4_USE_FACEBOOK_KEYS', 'false');
   vi.stubEnv('FACEBOOK_RAPIDAPI_KEYS', 'mock1,mock2');
   vi.resetModules();
   vi.useFakeTimers();

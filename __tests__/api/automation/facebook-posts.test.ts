@@ -225,6 +225,7 @@ describe('Facebook Automation: Scan Latest Posts & Auto Like (50đ) / Comment (7
       [429, { rateLimited: true }],
       [429, { budgetError: 'daily', retryAt: Date.parse('2026-12-19T17:00:00Z') }],
       [503, { budgetError: 'storage' }],
+      [503, { accessConflict: true }],
       [422, { unknownTimeCount: 2 }],
     ] as const)('reports incomplete scans as %i', async (status, fields) => {
       vi.mocked(scrapeFacebookPostsUnified).mockResolvedValueOnce({

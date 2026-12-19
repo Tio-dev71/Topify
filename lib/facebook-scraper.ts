@@ -27,6 +27,7 @@ export interface FacebookScrapeResult {
   filteredOutOldCount?: number;
   noRecentPosts?: boolean;
   rateLimited?: boolean;
+  accessConflict?: boolean;
   budgetError?: 'daily' | 'storage';
   retryAt?: number;
   unknownTimeCount?: number;
@@ -582,6 +583,7 @@ export async function scrapeFacebookPostsUnified(
   let liveFilteredOutOld = 0;
   let unknownTimeCount = 0;
   let rateLimited = false;
+  let accessConflict = false;
   let budgetError: FacebookScrapeResult['budgetError'];
   let retryAt: number | undefined;
 
@@ -616,6 +618,7 @@ export async function scrapeFacebookPostsUnified(
     try {
       const rapidRes = await getFacebookDeepPosts(normalizedUrl, { maxPages: 2, minPosts: limit, workspaceId: userWorkspaceId });
       rateLimited = Boolean(rapidRes?.rateLimited);
+      accessConflict = Boolean(rapidRes?.accessConflict);
       budgetError = rapidRes?.budgetError;
       retryAt = rapidRes?.retryAt;
       if (rapidRes?.posts && rapidRes.posts.length > 0) {
@@ -642,9 +645,9 @@ export async function scrapeFacebookPostsUnified(
             url: cleanUrl,
             content: p.message || p.text || p.content || p.caption || 'Bài viết trên Fanpage Facebook',
             mediaUrl: p.image || p.full_picture || p.media_url || p.thumbnail || null,
-            likesCount: Number(p.likes_count || p.reactions_count || 12),
-            commentsCount: Number(p.comments_count || 3),
-            sharesCount: Number(p.shares_count || 1),
+            likesCount: Number(p.likes_count ?? p.reactions_count ?? 0),
+            commentsCount: Number(p.comments_count ?? 0),
+            sharesCount: Number(p.shares_count ?? 0),
             postedAt: (postedAtDate || new Date()).toISOString(),
             postedAtKnown: known,
           };
@@ -728,8 +731,8 @@ export async function scrapeFacebookPostsUnified(
     source,
     filteredOutOldCount: liveFilteredOutOld,
     unknownTimeCount,
-    rateLimited, budgetError, retryAt,
-    noRecentPosts: finalPosts.length === 0 && liveFilteredOutOld > 0 && !unknownTimeCount && !rateLimited && !budgetError,
+    rateLimited, budgetError, retryAt, accessConflict,
+    noRecentPosts: finalPosts.length === 0 && liveFilteredOutOld > 0 && !unknownTimeCount && !rateLimited && !budgetError && !accessConflict,
   };
 
   // 5. Save or Sync with Competitor Database (F051)
