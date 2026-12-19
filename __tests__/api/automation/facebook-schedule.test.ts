@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import {
-  scanSources, scheduleResult, scheduleScanLimit,
+  historyForTarget, scanSources, scheduleResult, scheduleScanLimit,
 } from '../../../electron-app/frontend/src/components/automation/facebookSchedule';
 
 
@@ -14,6 +14,33 @@ const post = (id: number, age = 10) => ({
 });
 
 describe('scheduled Facebook scans', () => {
+  it('only shares history between matching destinations, including pending reviews', () => {
+    const schedules = [
+      { pageUrl: 'facebook.com/groups/1/', interactedPostUrls: [post(1).url], pendingReviewPostUrls: [post(2).url] },
+      { pageUrl: 'https://www.facebook.com/groups/10/', interactedPostUrls: [post(3).url] },
+    ];
+    expect(historyForTarget('https://m.facebook.com/groups/1?ref=abc', schedules)).toEqual([post(1).url, post(2).url]);
+  });
+
+  it('reports the desktop read even when every post was filtered before IPC', async () => {
+    const server = vi.fn();
+    const result = await scanSources([async () => ({
+      success: true, posts: [], skippedCount: 63, readCount: 68, filteredOutOldCount: 3, unknownTimeCount: 2,
+      source: 'local_playwright_auth', scrolls: 14, stopReason: 'budget',
+    }), server]);
+    expect(result.message).toContain('đã đọc 68 bài');
+    expect(result.message).toContain('bỏ qua 63 bài');
+    expect(result.message).toContain('có thể còn bài');
+    expect(server).not.toHaveBeenCalled();
+  });
+
+  it('stops on a login challenge even if another source is available', async () => {
+    const server = vi.fn();
+    const result = await scanSources([async () => ({success: false, stopScan: true, error: 'Checkpoint'}), server]);
+    expect(result.error).toBe('Checkpoint');
+    expect(server).not.toHaveBeenCalled();
+  });
+
   it('finds a 10-hour post after the first five, skipping alternative links to the same IDs', async () => {
     const posts = [1, 2, 3, 4, 5, 6].map(id => post(id));
     const skip = posts.slice(0, 5).map(p => p.url.replace('www.', 'm.').replace('/posts/', '/permalink/') + '?ref=test');

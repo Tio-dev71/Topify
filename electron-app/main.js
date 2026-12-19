@@ -328,7 +328,12 @@ ipcMain.handle('get-running-automation-tasks', async () => {
 ipcMain.handle('scan-facebook-posts', async (event, scanData) => {
   try {
     console.log('[Electron IPC] Quét bài viết Facebook cục bộ cho:', scanData?.targetUrl);
-    return await scanFacebookPostsLocal(scanData || {});
+    return await scanFacebookPostsLocal({
+      ...scanData,
+      onProgress: counts => {
+        if (!event.sender.isDestroyed()) event.sender.send('facebook-scan-progress', { scanId: scanData?.scanId, ...counts });
+      },
+    });
   } catch (error) {
     console.error('[Electron IPC] Lỗi scan-facebook-posts:', error.message);
     return { success: false, posts: [], error: error.message };

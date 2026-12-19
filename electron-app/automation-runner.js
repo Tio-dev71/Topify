@@ -4,6 +4,7 @@ const os = require('os');
 const fs = require('fs');
 const {
   activeBrowsers,
+  launchFacebookProfile,
   prepareProxyForBrowser,
   isNetworkOrProxyFailure,
   dismissFacebookPopups,
@@ -12,9 +13,8 @@ const {
 const { getOrCreateDeviceProfile, injectDeviceFingerprint } = require('./device-fingerprint');
 const {
   DEFAULT_MAX_POST_AGE_HOURS,
-  pickBestPostDate,
-  isPostWithinMaxAge,
 } = require('./fb-post-time');
+const { extractPostsFromLoadedPage } = require('./facebook-feed');
 
 
 const stopFlags = new Set(); // Keep track of stopped tasks
@@ -486,238 +486,9 @@ function buildScanNavigationUrl(rawUrl) {
   }
 }
 
-function cleanScannedPostUrl(rawUrl, fallbackBaseUrl) {
-  if (!rawUrl) return fallbackBaseUrl;
-  try {
-    const parsed = new URL(rawUrl, fallbackBaseUrl);
-    const storyFbid = parsed.searchParams.get('story_fbid') || parsed.searchParams.get('fbid');
-    const entityId = parsed.searchParams.get('id');
-
-    if (
-      parsed.pathname.includes('permalink.php') ||
-      parsed.pathname.includes('story.php') ||
-      parsed.pathname.includes('photo.php') ||
-      storyFbid !== null
-    ) {
-      const retained = [];
-      if (storyFbid) retained.push(`story_fbid=${encodeURIComponent(storyFbid)}`);
-      if (entityId && entityId !== storyFbid) retained.push(`id=${encodeURIComponent(entityId)}`);
-      return `${parsed.origin}${parsed.pathname}${retained.length > 0 ? '?' + retained.join('&') : ''}`;
-    }
-
-    parsed.search = '';
-    parsed.hash = '';
-    return parsed.toString();
-  } catch {
-    return String(rawUrl).split('?')[0];
-  }
-}
-
-async function extractPostsFromLoadedPage(page, baseUrl, limit = 5, maxAgeHours = DEFAULT_MAX_POST_AGE_HOURS) {
-  const collected = [];
-  const seenKeys = new Set();
-  const unknownKeys = new Set();
-  const filteredOldKeys = new Set();
-  const resolvedMaxAgeHours = Number(maxAgeHours) > 0 ? Number(maxAgeHours) : 0;
-
-  const rawTitle = await page.title().catch(() => '');
-  const cleanPageName = rawTitle.replace(/\s*\|\s*Facebook$/i, '').trim() || 'Facebook';
-
-  const avatarUrl = await page.evaluate(() => {
-    const img = document.querySelector('image[*|href], svg image, div[role="main"] img');
-    if (!img) return null;
-    return img.getAttribute('xlink:href') || img.src || null;
-  }).catch(() => null);
-
-  for (let scroll = 0; scroll < 5; scroll++) {
-    if (page.url().includes('/login') || page.url().includes('checkpoint')) {
-      break;
-    }
-
-    const articles = await page.evaluate(() => {
-      const items = [];
-      const arts = Array.from(document.querySelectorAll('div[role="article"]'));
-
-      for (const art of arts) {
-        // Ignore nested comment articles inside a parent post
-        if (art.parentElement && art.parentElement.closest('div[role="article"]')) continue;
-        const artAria = (art.getAttribute('aria-label') || '').toLowerCase();
-        if (artAria.includes('bình luận') || artAria.includes('comment')) continue;
-
-        const ownLinks = Array.from(art.querySelectorAll('a')).filter(
-          (a) => a.closest('div[role="article"]') === art
-        );
-
-        const links = ownLinks
-          .map((a) => a.href)
-          .filter(
-            (h) =>
-              h &&
-              (h.includes('/posts/') ||
-                h.includes('/permalink/') ||
-                h.includes('/photos/') ||
-                h.includes('/videos/') ||
-                h.includes('/reel/') ||
-                h.includes('/reels/') ||
-                h.includes('permalink.php') ||
-                h.includes('story_fbid')) &&
-              !h.includes('comment_id') &&
-              !h.includes('reply_comment_id')
-          );
-
-        if (links.length === 0) continue;
-
-        const textNodes = Array.from(art.querySelectorAll('div[dir="auto"]'))
-          .filter((e) => e.closest('div[role="article"]') === art)
-          .map((e) => (e.textContent || '').trim())
-          .filter((t) => t.length > 5);
-
-        const uniqueTexts = [];
-        for (const t of textNodes) {
-          if (!uniqueTexts.some((u) => u.includes(t) || t.includes(u))) {
-            uniqueTexts.push(t);
-          }
-        }
-        const content = uniqueTexts.join('\n\n');
-
-        const imgs = Array.from(art.querySelectorAll('img'))
-          .filter((img) => img.closest('div[role="article"]') === art)
-          .map((img) => img.src)
-          .filter((s) => s && s.startsWith('https://') && !s.includes('emoji.php') && !s.includes('rsrc.php') && !s.includes('static.xx.fbcdn'));
-
-        // Extract post timestamp candidates exclusively within the article's own scope
-        const dateCandidates = [];
-        const timeTags = Array.from(art.querySelectorAll('abbr[data-utime], [data-utime], time[datetime]')).filter(
-          (el) => el.closest('div[role="article"]') === art
-        );
-        for (const tt of timeTags) {
-          const utime = tt.getAttribute('data-utime');
-          const datetime = tt.getAttribute('datetime');
-          const tAria = tt.getAttribute('aria-label');
-          const tTitle = tt.getAttribute('title');
-          if (utime) dateCandidates.push(utime);
-          if (datetime) dateCandidates.push(datetime);
-          if (tAria) dateCandidates.push(tAria);
-          if (tTitle) dateCandidates.push(tTitle);
-        }
-
-        const dateLinks = ownLinks.filter((a) => {
-          const h = a.href || '';
-          return (
-            (h.includes('/posts/') ||
-              h.includes('/permalink/') ||
-              h.includes('/photos/') ||
-              h.includes('/videos/') ||
-              h.includes('/reel/') ||
-              h.includes('/reels/') ||
-              h.includes('permalink.php') ||
-              h.includes('story_fbid')) &&
-            !h.includes('comment_id') &&
-            !h.includes('reply_comment_id')
-          );
-        });
-
-        for (const dl of dateLinks) {
-          const aria = dl.getAttribute('aria-label');
-          const title = dl.getAttribute('title');
-          const labelled = dl.getAttribute('aria-labelledby');
-          const txt = (dl.innerText || dl.textContent || '').trim();
-          if (aria) dateCandidates.push(aria);
-          if (labelled) {
-            for (const id of labelled.split(/\s+/)) {
-              const ref = id ? document.getElementById(id) : null;
-              if (ref && ref.textContent) dateCandidates.push(ref.textContent);
-            }
-          }
-          if (title) dateCandidates.push(title);
-          if (txt) dateCandidates.push(txt);
-        }
-
-        // Never let dates in the body or a nested comment override the post's time.
-        const headerDates = Array.from(art.querySelectorAll('h2, h3, h4, [role="heading"]'))
-          .filter(el => el.closest('[role="article"]') === art)
-          .map(el => (el.parentElement?.innerText || '').trim())
-          .filter(text => text.length <= 160)
-          .flatMap(text => text.split(/[·\n]/).map(part => part.trim()));
-
-        items.push({
-          mainLink: links[0],
-          content: content || 'Bài viết trên Facebook',
-          mediaUrl: imgs[0] || null,
-          dateCandidates, headerDates,
-        });
-      }
-      return items;
-    });
-
-    for (const item of articles) {
-      const cleanLink = cleanScannedPostUrl(item.mainLink, baseUrl);
-      const isPostLink =
-        cleanLink &&
-        cleanLink !== baseUrl &&
-        (cleanLink.includes('/posts/') ||
-          cleanLink.includes('/permalink/') ||
-          cleanLink.includes('/photos/') ||
-          cleanLink.includes('/videos/') ||
-          cleanLink.includes('/reel/') ||
-          cleanLink.includes('/reels/') ||
-          cleanLink.includes('permalink.php') ||
-          cleanLink.includes('story_fbid'));
-
-      if (!isPostLink || seenKeys.has(cleanLink)) continue;
-
-      const primary = pickBestPostDate(item.dateCandidates || []);
-      const { date: parsedDate, known: postedAtKnown } = primary.known
-        ? primary : pickBestPostDate(item.headerDates || []);
-      const safeDate = parsedDate || new Date();
-
-      // React can populate the timestamp after the link. Recheck unknowns on the next scroll.
-      if (resolvedMaxAgeHours && resolvedMaxAgeHours > 0 && !postedAtKnown) {
-        unknownKeys.add(cleanLink);
-        continue;
-      }
-      unknownKeys.delete(cleanLink);
-      seenKeys.add(cleanLink);
-      if (resolvedMaxAgeHours && resolvedMaxAgeHours > 0 && !isPostWithinMaxAge(safeDate, resolvedMaxAgeHours, postedAtKnown)) {
-        filteredOldKeys.add(cleanLink);
-        continue;
-      }
-
-      const matchId = cleanLink.match(/\/(posts|permalink|photos|videos|reel|reels)\/([^/?#]+)/i);
-      const postId = matchId ? matchId[2] : `fb_local_${Date.now()}_${collected.length + 1}`;
-
-      collected.push({
-        id: postId,
-        externalId: postId,
-        url: cleanLink,
-        content: item.content,
-        mediaUrl: item.mediaUrl,
-        likesCount: 0,
-        commentsCount: 0,
-        sharesCount: 0,
-        postedAt: safeDate.toISOString(),
-        postedAtKnown,
-      });
-
-      if (collected.length >= limit) break;
-    }
-
-    if (collected.length >= limit) break;
-    await page.mouse.wheel(0, 1600).catch(() => {});
-    await safeWait(page, 1800);
-  }
-
-  return {
-    pageName: cleanPageName,
-    avatarUrl,
-    posts: collected.slice(0, limit),
-    filteredOutOldCount: filteredOldKeys.size,
-    unknownTimeCount: unknownKeys.size,
-  };
-}
-
 function emptyScanResult(res, hours, source) {
   const base = { ...res, source, posts: [] };
+  if (res.skippedCount) return { ...base, success: true };
   if (res.unknownTimeCount) {
     return { ...base, success: false, error: `Chưa đọc được giờ đăng của ${res.unknownTimeCount} bài.` };
   }
@@ -725,7 +496,7 @@ function emptyScanResult(res, hours, source) {
     return { ...base, success: true, noRecentPosts: true,
       message: `Chỉ đọc được ${res.filteredOutOldCount} bài ngoài khoảng ${hours}h.` };
   }
-  return { ...base, success: false, error: 'Trình duyệt chưa đọc được bài trên trang hoặc nhóm.' };
+  return { ...base, success: false, error: source === 'local_playwright_auth' ? 'Phiên đã đăng nhập chưa đọc được liên kết bài viết. Kiểm tra quyền xem trang hoặc nhóm.' : 'Trình duyệt công khai chưa đọc được bài.' };
 }
 
 /**
@@ -736,7 +507,7 @@ async function scanFacebookPostsLocal({
   targetUrl,
   limit = 5,
   maxAgeHours = DEFAULT_MAX_POST_AGE_HOURS,
-  accounts = [], authToken, workspaceId,
+  accounts = [], authToken, workspaceId, fullWindow, skip, onProgress,
 } = {}) {
   const navUrl = buildScanNavigationUrl(targetUrl);
   if (!navUrl) {
@@ -749,25 +520,34 @@ async function scanFacebookPostsLocal({
   const liveAccounts = Array.isArray(accounts)
     ? accounts.filter(a => a && a.status === 'LIVE')
     : [];
-  const profileId = a => a.profileId || a.id || (a.uid ? 'profile_' + a.uid : '');
-  const available = liveAccounts.filter(a => !activeBrowsers.get(profileId(a))?.manualSession);
-  const chosen = available.find(a => activeBrowsers.has(profileId(a)))
-    || available.find(a => {
-      const id = profileId(a);
-      return id && /^[a-z0-9_-]+$/i.test(id) && fs.existsSync(path.join(os.homedir(), '.autopost', 'profiles', id));
-    });
+  const options = {
+    fullWindow: fullWindow === true,
+    skip: Array.isArray(skip) ? skip.filter(x => typeof x === 'string') : [],
+    progress: onProgress,
+  };
+  const matches = a => !!a.profileId && /^[a-zA-Z0-9_-]+$/.test(a.profileId);
+  const available = liveAccounts.filter(matches);
+  // Use one authorized profile. A manual window is read in a separate tab only.
+  const chosen = available.find(a => {
+    const ctx = activeBrowsers.get(a.profileId);
+    return ctx && (ctx.proxyConfigStr || '') === (a.proxy || '');
+  }) || available.find(a => fs.existsSync(path.join(os.homedir(), '.autopost', 'profiles', a.profileId, 'Default', 'Preferences')));
   const session = chosen && await health.exclusive(chosen.profileId, async () => {
     const auth = { authToken, workspaceId };
     await health.preflight(chosen, auth);
-    return scanProfile(chosen, navUrl, limit, resolvedMaxAgeHours, auth);
-  }).catch(err => ({ success: false, posts: [], error: err.healthError ? err.message : 'Không đọc được hồ sơ.' }));
-  if (session?.success) return session;
-  const result = await scanPublic(navUrl, limit, resolvedMaxAgeHours);
-  if (session?.unknownTimeCount && !result?.posts?.length) return session;
-  return result || session || { success: false, posts: [], error: 'Không đọc được bài công khai hoặc phiên đăng nhập.' };
+    return scanProfile(chosen, navUrl, limit, resolvedMaxAgeHours, auth, options);
+  }).catch(err => ({ success: false, posts: [], stopScan: !!err.accountStatus, error: err.healthError ? err.message : 'Không đọc được hồ sơ.' }));
+  if (session?.success || session?.stopScan) return session;
+  const result = await scanPublic(navUrl, limit, resolvedMaxAgeHours, options);
+  if (result?.success) return result;
+  if (session) return session;
+  return { success: false, posts: [], error: [
+    available.length ? 'Máy này chưa có hồ sơ Chrome đã lưu của tài khoản LIVE.' : 'Chưa có hồ sơ Facebook LIVE sẵn sàng.',
+    result?.error || 'Không đọc được bài công khai.',
+  ].join(' ') };
 }
 
-async function scanPublic(navUrl, limit, resolvedMaxAgeHours) {
+async function scanPublic(navUrl, limit, resolvedMaxAgeHours, options) {
   let anonymousBrowser = null;
   let anonymousResult = null;
   try {
@@ -797,7 +577,7 @@ async function scanPublic(navUrl, limit, resolvedMaxAgeHours) {
     await dismissFacebookPopups(page);
 
     if (!page.url().includes('/login') && !page.url().includes('checkpoint')) {
-      const res = await extractPostsFromLoadedPage(page, navUrl, limit, resolvedMaxAgeHours);
+      const res = await extractPostsFromLoadedPage(page, navUrl, limit, resolvedMaxAgeHours, options);
       anonymousResult = res.posts.length
         ? { ...res, success: true, noRecentPosts: false, source: 'local_playwright' }
         : emptyScanResult(res, resolvedMaxAgeHours, 'local_playwright');
@@ -813,88 +593,41 @@ async function scanPublic(navUrl, limit, resolvedMaxAgeHours) {
   return anonymousResult;
 }
 
-async function scanProfile(chosenAcc, navUrl, limit, resolvedMaxAgeHours, auth) {
-  const safeProfileId = chosenAcc.profileId || chosenAcc.id || (chosenAcc.uid ? `profile_${chosenAcc.uid}` : `profile_${Date.now()}`);
-  let browser = activeBrowsers.get(safeProfileId);
-  let openedTempBrowser = false;
-
+async function scanProfile(account, navUrl, limit, hours, auth, options) {
+  const existing = activeBrowsers.get(account.profileId);
+  if (existing && (existing.proxyConfigStr || '') !== (account.proxy || '')) {
+    return { success: false, posts: [], error: 'Proxy của cửa sổ đang mở khác cấu hình hồ sơ.' };
+  }
+  const browser = existing || await launchFacebookProfile(account.profileId, account.proxy, { temporary: true });
+  let page;
   try {
-    if (!browser) {
-      const userDataDir = path.join(os.homedir(), '.autopost', 'profiles', safeProfileId);
-      const deviceProfile = getOrCreateDeviceProfile(safeProfileId, userDataDir);
-
-      let proxyOptions = null;
-      let proxyCleanup = null;
-
-      if (chosenAcc.proxy) {
-        const { proxyOptions: resolvedProxy, cleanup } = await prepareProxyForBrowser(chosenAcc.proxy, safeProfileId);
-        if (resolvedProxy) {
-          proxyOptions = resolvedProxy;
-          proxyCleanup = cleanup;
-        }
-      }
-
-      const opts = buildPlaywrightLaunchOptions(deviceProfile, proxyOptions, {
-        headless: true,
-        viewport: { width: 1280, height: 1800 },
-      });
-
-      try {
-        try {
-          browser = await chromium.launchPersistentContext(userDataDir, { ...opts, channel: 'chrome' });
-        } catch {
-          const fallbackOpts = { ...opts };
-          delete fallbackOpts.channel;
-          browser = await chromium.launchPersistentContext(userDataDir, fallbackOpts);
-        }
-      } catch (launchErr) {
-        if (proxyCleanup) await proxyCleanup().catch(() => {});
-        throw launchErr;
-      }
-
-      browser._proxyCleanup = proxyCleanup;
-      openedTempBrowser = true;
-      await injectDeviceFingerprint(browser, deviceProfile);
-    }
-
-    if (!openedTempBrowser && (browser.proxyConfigStr || '') !== (chosenAcc.proxy || '')) return null;
-    await health.identity(browser, chosenAcc);
-    const page = await browser.newPage();
-    try {
-      const response = await page.goto(navUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
-      if (!response?.ok()) return null;
-      await safeWait(page, 2500);
+    await health.identity(browser, account);
+    page = await browser.newPage();
+    const response = await page.goto(navUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
+    await health.checkGate(page);
+    if (!response?.ok()) return { success: false, posts: [], error: 'Phiên Facebook không tải được trang hoặc nhóm.' };
+    await safeWait(page, 1500);
+    const check = async () => {
       await health.checkGate(page);
-      await health.identity(browser, chosenAcc);
-      await dismissFacebookPopups(page);
-
-      const res = await extractPostsFromLoadedPage(page, navUrl, limit, resolvedMaxAgeHours);
-      await health.checkGate(page);
-      if (res.posts.length > 0) {
-        console.log(`[LocalScan] ✅ Quét thành công ${res.posts.length} bài trong ${resolvedMaxAgeHours}h qua profile [${safeProfileId}].`);
-        return {
-          success: true,
-          pageName: res.pageName,
-          avatarUrl: res.avatarUrl,
-          posts: res.posts,
-          filteredOutOldCount: res.filteredOutOldCount,
-          noRecentPosts: false,
-          source: 'local_playwright_auth',
-        };
+      await health.identity(browser, account);
+      const target = new URL(navUrl);
+      const current = new URL(page.url());
+      if (target.pathname.startsWith('/groups/') && !current.pathname.startsWith('/groups/')) {
+        throw Object.assign(new Error('Facebook đã chuyển khỏi nhóm cần quét.'), { healthError: true });
       }
-      return emptyScanResult(res, resolvedMaxAgeHours, 'local_playwright_auth');
-    } finally {
-      await page.close().catch(() => {});
-    }
+    };
+    const res = await extractPostsFromLoadedPage(page, navUrl, limit, hours, { ...options, check });
+    await check();
+    return res.posts.length
+      ? { ...res, success: true, noRecentPosts: false, source: 'local_playwright_auth' }
+      : emptyScanResult(res, hours, 'local_playwright_auth');
   } catch (err) {
-    if (err.accountStatus) await health.reportHold(chosenAcc, err.accountStatus, auth);
-    return { success: false, posts: [], error: err.healthError ? err.message : 'Không thể kết nối phiên Facebook.' };
+    if (err.accountStatus) await health.reportHold(account, err.accountStatus, auth);
+    return { success: false, posts: [], stopScan: !!err.accountStatus,
+      error: err.healthError ? err.message : 'Không thể đọc phiên Facebook. Kiểm tra tab quét, mạng và proxy.' };
   } finally {
-    if (openedTempBrowser && browser) {
-      const cleanup = browser._proxyCleanup;
-      await browser.close().catch(() => {});
-      if (cleanup) await cleanup().catch(() => {});
-    }
+    if (!existing) await browser.close().catch(() => {});
+    else if (page) await page.close().catch(() => {});
   }
 }
 

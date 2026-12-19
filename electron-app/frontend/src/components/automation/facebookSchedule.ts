@@ -50,6 +50,13 @@ function isPostWithin48Hours(post: ScannedPost, nowMs: number = Date.now()): boo
 interface ScanResponse {
   success: boolean;
   posts?: ScannedPost[];
+  stopScan?: boolean;
+  readCount?: number;
+  skippedCount?: number;
+  filteredOutOldCount?: number;
+  unknownTimeCount?: number;
+  scrolls?: number;
+  stopReason?: string;
   noRecentPosts?: boolean;
   message?: string;
   pageName?: string;
@@ -57,8 +64,36 @@ interface ScanResponse {
   error?: string;
 }
 
+export function historyForTarget(url: string, schedules: Array<{
+  pageUrl: string; interactedPostUrls: string[]; pendingReviewPostUrls?: string[];
+}>) {
+  function target(raw: string) {
+    const value = raw.trim().toLowerCase().replace(/^(?:https?:\/\/)?(?:[\w-]+\.)*(?:facebook|fb)\.com\//, '');
+    if (value.startsWith('profile.php?')) return new URLSearchParams(value.split('?')[1]).get('id');
+    const parts = value.split(/[?#]/)[0].split('/').filter(Boolean);
+    return parts.slice(0, parts[0] === 'groups' ? 2 : 1).join('/');
+  }
+  const key = target(url);
+  return [...new Set(schedules.filter(s => key && target(s.pageUrl) === key)
+    .flatMap(s => [...(s.interactedPostUrls || []), ...(s.pendingReviewPostUrls || [])]))];
+}
+
+function scanSummary(result: ScanResponse, eligible: number, skipped: number) {
+  const source = result.source === 'local_playwright_auth' ? 'Phiên Facebook đã đăng nhập'
+    : result.source === 'local_playwright' ? 'Trình duyệt công khai' : 'Máy chủ';
+  const details = [source + ' đã đọc ' + result.readCount + ' bài sau ' + result.scrolls + ' lần cuộn.'];
+  if (skipped) details.push('Đã bỏ qua ' + skipped + ' bài trong lịch sử hoặc chờ kiểm tra.');
+  if (result.filteredOutOldCount) details.push(result.filteredOutOldCount + ' bài quá 48 giờ.');
+  if (result.unknownTimeCount) details.push(result.unknownTimeCount + ' bài chưa rõ giờ đăng.');
+  details.push('Còn ' + eligible + ' bài trong 48 giờ.');
+  if (result.stopReason === 'budget') details.push('Đã tới giới hạn quét, có thể còn bài phía dưới.');
+  if (result.stopReason === 'stalled') details.push('Facebook không tải thêm bài.');
+  if (result.stopReason === 'older') details.push('Đã gặp liên tiếp các bài quá 48 giờ.');
+  return details.join(' ');
+}
+
 export function scheduleScanLimit(skip: string[]) {
-  // Leave room for unseen posts after the first batch, within the scanner's scroll budget.
+  // The server still accepts a numeric limit. Full-window desktop scans filter while scrolling.
   return Math.min(50, 5 + new Set(skip).size);
 }
 
@@ -82,6 +117,7 @@ export async function scanSources(
       continue;
     }
     if (!result?.success) {
+      if (result?.stopScan) return { ...result, posts: [] };
       errors.add(result?.error || 'Không đọc được danh sách bài viết.');
       continue;
     }
@@ -101,6 +137,12 @@ export async function scanSources(
       if (key) skipped.add(key);
       return !key;
     });
+    if (result.readCount && (posts.length || result.skippedCount || skipped.size || result.noRecentPosts || sawOld)) {
+      return {
+        ...result, posts,
+        message: scanSummary(result, posts.length, (result.skippedCount || 0) + skipped.size),
+      };
+    }
     if (posts.length) return { ...result, posts };
     if (skipped.size) {
       return { ...result, posts: [], message: `Đã bỏ qua ${skipped.size} bài trong 48h có trong lịch sử hoặc chờ kiểm tra.` };

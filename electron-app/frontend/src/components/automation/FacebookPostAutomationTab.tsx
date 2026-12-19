@@ -34,7 +34,7 @@ import api, { getElectronAuthContext } from '../../lib/axios';
 import { toast } from 'sonner';
 
 import {
-  MAX_POST_AGE_HOURS, scanSources, scheduleResult, scheduleScanLimit, type ScannedPost,
+  MAX_POST_AGE_HOURS, historyForTarget, scanSources, scheduleResult, scheduleScanLimit, type ScannedPost,
 } from './facebookSchedule';
 
 interface FbAccount {
@@ -136,7 +136,7 @@ export function FacebookPostAutomationTab() {
   const [scannedPosts, setScannedPosts] = useState<ScannedPost[]>([]);
   const [selectedPostIds, setSelectedPostIds] = useState<Set<string>>(new Set());
   const [pageTitle, setPageTitle] = useState('');
-  const [scanSource, setScanSource] = useState<string>('');
+  const [scanNotice, setScanNotice] = useState<string>('');
   const [trackedPages, setTrackedPages] = useState<Array<{ id: string; name: string; url: string }>>([]);
 
   // Manual Auto-Interact Settings
@@ -302,17 +302,32 @@ export function FacebookPostAutomationTab() {
   // ========================================================
   // UNIFIED SCAN HELPER (LOCAL ELECTRON FALLBACK FOR GROUPS / BLOCKED PAGES)
   // ========================================================
-  const scanPostsWithFallback = (scanUrl: string, limit: number, skip: string[] = []) => {
+  const scanPostsWithFallback = async (scanUrl: string, limit: number, skip: string[], scheduled = false) => {
     const targetUrl = scanUrl.trim();
-    const params = { targetUrl, limit, maxAgeHours: MAX_POST_AGE_HOURS };
+    const params = { targetUrl, limit: limit || 50, maxAgeHours: MAX_POST_AGE_HOURS };
     const local = window.electron?.scanFacebookPosts;
     const server = async () => (await api.post('/automation/facebook-posts', {
       action: 'scan', ...params,
     }, { timeout: 60000 })).data;
-    const desktop = local && (() => local({
-      ...params, ...getElectronAuthContext(), accounts: accounts.map(({ id, uid, profileId, status, proxy }) => ({ id, uid, profileId, status, proxy })),
-    }));
-    return scanSources(desktop ? [desktop, server] : [server], skip);
+    const desktop = async () => {
+      const scanId = crypto.randomUUID();
+      const off = window.electron?.onFacebookScanProgress?.(data => {
+        if (data.scanId !== scanId) return;
+        const message = 'Đã đọc ' + data.read + ' bài · Bỏ qua ' + data.skipped + ' · Cuộn ' + data.scrolls + ' lần';
+        if (scheduled) setQueueMessage(message);
+        else setScanStep(message);
+      });
+      try {
+        const latest = await api.get<FbAccount[]>('/facebook-accounts');
+        const profiles = Array.isArray(latest.data) ? latest.data : accounts;
+        setAccounts(profiles);
+        return await local!({
+          ...params, scanId, fullWindow: scheduled || limit === 0, skip, ...getElectronAuthContext(),
+          accounts: profiles.map(({ id, uid, profileId, status, proxy }) => ({ id, uid, profileId, status, proxy })),
+        });
+      } finally { off?.(); }
+    };
+    return scanSources(local ? [desktop, server] : [server], skip);
   };
 
   // ========================================================
@@ -325,9 +340,19 @@ export function FacebookPostAutomationTab() {
     setQueueMessage(`Đang chạy Fanpage: ${sched.pageName} (tránh xung đột)`);
 
     try {
-      const skip = [...(sched.interactedPostUrls || []), ...(sched.pendingReviewPostUrls || [])];
-      const scan = await scanPostsWithFallback(sched.pageUrl, scheduleScanLimit(skip), skip);
-      const targetPost = scan.posts[0];
+      const skip = historyForTarget(sched.pageUrl, schedules);
+      const scan = await scanPostsWithFallback(sched.pageUrl, scheduleScanLimit(skip), skip, true);
+      let targetPost = scan.posts[0];
+      if (targetPost) {
+        // The schedule may have changed on another desktop while this one was scrolling.
+        const latest = (await api.get('/automation/facebook-posts')).data.schedules as PageSchedule[];
+        const current = latest.find(s => s.id === sched.id);
+        if (!current || (sched.isActive && !current.isActive) || current.pageUrl !== sched.pageUrl) return;
+        const checked = await scanSources([async () => scan], historyForTarget(current.pageUrl, latest));
+        targetPost = checked.posts[0];
+        scan.message = checked.message;
+        sched = current;
+      }
       if (!targetPost) {
         await api.post('/automation/facebook-posts', {
           action: 'update_schedule_progress',
@@ -453,7 +478,7 @@ export function FacebookPostAutomationTab() {
           interactedPostUrls: Array.from(new Set([...(sched.interactedPostUrls || []), targetPost.url])),
         }),
         status: 'IDLE',
-        statusMessage: result.message,
+        statusMessage: [result.message, scan.message].filter(Boolean).join(' '),
       });
       const notify = result.confirmed ? toast.success : toast.warning;
       notify(`[${sched.pageName}] ${result.message}`);
@@ -626,20 +651,22 @@ export function FacebookPostAutomationTab() {
 
     setScanning(true);
     setScanStep('Đang kết nối Facebook...');
-    const t1 = setTimeout(() => setScanStep('Đang phân tích và trích xuất bài viết...'), 1800);
-    const t2 = setTimeout(() => setScanStep('Đang đồng bộ dữ liệu bài viết mới...'), 4000);
-
+    setScannedPosts([]);
+    setSelectedPostIds(new Set());
+    setScanNotice('');
     try {
-      const res = await scanPostsWithFallback(urlToScan, scanLimit);
+      const latest = (await api.get('/automation/facebook-posts')).data.schedules as PageSchedule[];
+      const skip = historyForTarget(urlToScan, latest);
+      const res = await scanPostsWithFallback(urlToScan, scanLimit, skip);
+      setScanNotice(res.message || res.error || '');
 
       if (res.success && res.posts.length > 0) {
         setScannedPosts(res.posts);
         setPageTitle(res.pageName || 'Fanpage Facebook');
-        setScanSource(res.source || '');
-        setSelectedPostIds(new Set(res.posts.map((p: any) => p.id)));
+        setSelectedPostIds(scanLimit === 0 ? new Set<string>() : new Set(res.posts.map(p => p.id)));
         toast.success(`Đã quét thành công ${res.posts.length} bài viết trong ${MAX_POST_AGE_HOURS}h qua từ Facebook!`);
         fetchTrackedPages();
-      } else if (res.success && res.noRecentPosts) {
+      } else if (res.success && (res.message || res.noRecentPosts)) {
         setScannedPosts([]);
         setSelectedPostIds(new Set());
         setPageTitle(res.pageName || 'Fanpage Facebook');
@@ -651,8 +678,6 @@ export function FacebookPostAutomationTab() {
       console.error('Scan error', err);
       toast.error(err?.message || 'Lỗi khi quét bài viết mới');
     } finally {
-      clearTimeout(t1);
-      clearTimeout(t2);
       setScanning(false);
       setScanStep('');
     }
@@ -1221,7 +1246,9 @@ export function FacebookPostAutomationTab() {
                           <td className="px-4 py-3.5">
                             <div className="space-y-1">
                               {statusBadge}
-                              {sched.statusMessage && (
+                              {activeRunningScheduleId === sched.id ? (
+                                <div role="status" className="text-[11px] text-blue-700 whitespace-normal">{queueMessage}</div>
+                              ) : sched.statusMessage && (
                                 <div className="text-[10px] text-gray-500 max-w-[200px] whitespace-normal break-words" title={sched.statusMessage}>
                                   {sched.statusMessage}
                                 </div>
@@ -1360,7 +1387,7 @@ export function FacebookPostAutomationTab() {
                   Bước 1: Quét Bài Viết Mới Nhất từ Fanpage / Group
                 </h3>
                 <p className="text-xs text-gray-500 mt-0.5">
-                  Nhập liên kết Fanpage hoặc chọn mẫu các trang tin tức phổ biến để tự động crawl bài viết mới nhất
+                  Quét bằng phiên Facebook trong Topify. Bài đã xử lý hoặc chờ kiểm tra trong lịch sẽ được bỏ qua.
                 </p>
               </div>
 
@@ -1409,6 +1436,7 @@ export function FacebookPostAutomationTab() {
                   onChange={e => setScanLimit(Number(e.target.value))}
                   className="px-3 py-3 bg-gray-50 border border-gray-200 rounded-2xl text-xs font-semibold focus:outline-none focus:ring-2 focus:ring-purple-500"
                 >
+                  <option value={0}>Quét trong 48 giờ · tự chọn bài</option>
                   <option value={5}>Quét 5 bài gần nhất</option>
                   <option value={10}>Quét 10 bài gần nhất</option>
                   <option value={20}>Quét 20 bài gần nhất</option>
@@ -1433,6 +1461,7 @@ export function FacebookPostAutomationTab() {
                 </button>
               </div>
             </div>
+            {scanNotice && <p role="status" className="text-xs leading-5 text-gray-700">{scanNotice}</p>}
           </div>
 
           {/* Scanned Posts & Config */}

@@ -7,6 +7,7 @@ const os = require('node:os');
 const { chromium } = require('../../../electron-app/node_modules/playwright');
 const { activeBrowsers } = require('../../../electron-app/playwright-runner');
 const { manualSession } = require('../../../electron-app/facebook-health');
+const { scanFacebookPostsLocal } = require('../../../electron-app/automation-runner');
 
 async function test() {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'topify-verify-'));
@@ -61,6 +62,14 @@ async function test() {
     assert.equal(writes[0].verifiedAtVersion, 'v1');
     assert.equal(writes[0].cookie, 'c_user=42');
     assert.equal(status, 'LIVE');
+    const scan = () => scanFacebookPostsLocal({
+      accounts: [{ ...account, status: 'LIVE' }], authToken: 'offline',
+      targetUrl: 'facebook.com/groups/123/', limit: 1,
+    });
+    const fixture = '<div role="article"><a href="/groups/123/posts/111/">5h</a></div>';
+    html = fixture;
+    assert.equal((await scan()).posts[0].id, '111');
+    assert.equal(contexts.size, 0);
     html = null;
     await assert.rejects(verify(), /mạng hoặc proxy/);
     assert.equal(contexts.size, 0);
@@ -84,6 +93,18 @@ async function test() {
     assert.equal(originalPage.url(), 'https://www.facebook.com/fixture/');
     assert.equal(originalPage.isClosed(), false);
     assert.equal(writes.length, 3);
+    html = fixture;
+    const read = await scan();
+    assert.equal(read.source, 'local_playwright_auth');
+    assert.equal(read.posts[0].id, '111');
+    assert.equal(launches, before);
+    assert.equal(ctx.pages().length, 1);
+    assert.equal(originalPage.url(), 'https://www.facebook.com/fixture/');
+    html = '<input autocomplete="one-time-code">';
+    const blocked = await scan();
+    assert.equal(blocked.stopScan, true);
+    assert.equal(status, 'CHECKPOINT');
+    assert.equal(ctx.pages().length, 1);
     await ctx.close();
     assert.equal(activeBrowsers.size, 0);
     console.log('Saved and open Chrome sessions, locks, proxy mismatch, offline failure, challenge, and cleanup passed.');

@@ -22,6 +22,11 @@ contextBridge.exposeInMainWorld('electron', {
     ipcRenderer.on('autopost-status', listener);
     return () => ipcRenderer.removeListener('autopost-status', listener);
   },
+  onFacebookScanProgress: (callback) => {
+    const listener = (_event, data) => callback(data);
+    ipcRenderer.on('facebook-scan-progress', listener);
+    return () => ipcRenderer.removeListener('facebook-scan-progress', listener);
+  },
   onAutomationProgress: (callback) => {
     const listener = (_event, value) => callback(value);
     ipcRenderer.on('automation-progress', listener);
