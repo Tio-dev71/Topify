@@ -1,3 +1,4 @@
+const { checkGate } = require('./facebook-health');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
@@ -379,6 +380,7 @@ async function taskFbFarmReels(page, config, profileId) {
   if (!config.targetUrl) {
     console.log(`Farming general reels`);
     await page.goto(reelsUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
+    await checkGate(page);
     await safeWait(page, 5000);
 
     const reelHandle = await safePageEvaluateHandle(page, () => {
@@ -420,6 +422,7 @@ async function taskFbFarmReels(page, config, profileId) {
   for (let i = 0; i < config.actionCount; i++) {
     if (config.checkStop && config.checkStop()) throw new Error('Task stopped by user');
     await page.goto(reelsUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
+    await checkGate(page);
     await safeWait(page, 4000);
 
     if (i > 4) {
@@ -497,6 +500,7 @@ async function taskFbAutoInteract(page, config, profileId) {
   const feedUrl = targetUrl || 'https://www.facebook.com/';
   console.log(`Farming feed at ${feedUrl}`);
   await page.goto(feedUrl, { waitUntil: 'domcontentloaded', timeout: 35000 });
+  await checkGate(page);
   await safeWait(page, 4000);
 
   await safePageEvaluate(page, () => { window._topifyCommented = new Set(); });
@@ -527,6 +531,7 @@ async function taskFbAddFriendsGroup(page, config, profileId) {
 
   console.log(`Navigating to ${url}...`);
   await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 });
+  await checkGate(page);
   await safeWait(page, 4000 + Math.random() * 2000);
 
   const joinHandle = await safePageEvaluateHandle(page, () => {
@@ -614,6 +619,7 @@ async function taskFbInviteToGroup(page, config, profileId) {
 
   console.log(`Navigating to ${url}...`);
   await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 });
+  await checkGate(page);
   await safeWait(page, 4000 + Math.random() * 2000);
 
   const joinHandle = await safePageEvaluateHandle(page, () => {
@@ -807,17 +813,8 @@ async function taskFbBuffPost(page, config, profileId) {
   ensurePageAlive(page);
   console.log(`[BuffPost] Điều hướng đến: ${config.targetUrl}`);
 
-  // Điều hướng có retry an toàn
-  const navTarget = async () => {
-    await page.goto(config.targetUrl, { waitUntil: 'domcontentloaded', timeout: 35000 });
-  };
-  try {
-    await navTarget();
-  } catch (navErr) {
-    console.warn(`[BuffPost] Lỗi điều hướng lần 1 (${navErr.message}), thử lại sau 2 giây...`);
-    await safeWait(page, 2000);
-    await navTarget();
-  }
+  await page.goto(config.targetUrl, { waitUntil: 'domcontentloaded', timeout: 35000 });
+  await checkGate(page);
   await safeWait(page, 3000 + Math.random() * 2000);
 
   // Chờ thêm tối đa 6s để modal bài viết hoặc nội dung chính dựng xong nút tương tác (tránh proxy chậm)
@@ -836,11 +833,7 @@ async function taskFbBuffPost(page, config, profileId) {
     return Boolean(main && main.querySelectorAll('[role="button"]').length > 0);
   }, { timeout: 6000 }).catch(() => { });
 
-  // Kiểm tra nếu bị redirect sang trang đăng nhập hoặc checkpoint
-  const currentUrl = page.url();
-  if (currentUrl.includes('/login') || currentUrl.includes('/checkpoint') || currentUrl.includes('stype=lo')) {
-    throw new Error(`Phiên Facebook bị gián đoạn hoặc bị đăng xuất khi mở bài viết: ${config.targetUrl}`);
-  }
+  await checkGate(page);
 
   // Kiểm tra bài viết có hiển thị được không
   const pageCheck = await safePageEvaluate(page, () => {
@@ -1768,6 +1761,7 @@ async function taskFbAutoPostsInteract(page, config, profileId) {
     let postRes = null;
     try {
       postRes = await taskFbBuffPost(page, postConfig, profileId);
+      await checkGate(page);
       alreadyInteracted ||= Boolean(postRes?.alreadyLiked || postRes?.alreadyCommented);
       needsReview ||= Boolean(postRes?.needsReview);
       if (postRes && postRes.liked) {
@@ -1789,6 +1783,11 @@ async function taskFbAutoPostsInteract(page, config, profileId) {
       );
     } catch (postErr) {
       if (attempted && !postRes) needsReview = true;
+      if (postErr.healthError || page.isClosed() || /net::|timeout|proxy/i.test(postErr.message)) {
+        postErr.partial = { totalLikesDone, totalCommentsDone, alreadyInteracted, needsReview,
+          totalCost: totalLikesDone * 50 + totalCommentsDone * 70 };
+        throw postErr;
+      }
       console.warn(`[AutoPostsInteract] Cảnh báo tương tác bài ${postUrl}:`, postErr.message);
       await logHistory(profileId, 'POST_WARNING', postUrl, `Tương tác bài [${idx + 1}/${postList.length}] ghi nhận: ${postErr.message}`);
     }
@@ -2001,6 +2000,7 @@ async function taskFbPostGroup(page, config, profileId) {
   // Bước 1: Điều hướng tới trang Group
   const navGroup = async () => {
     await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 45000 });
+    await checkGate(page);
   };
   try {
     await navGroup();

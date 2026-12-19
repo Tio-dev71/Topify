@@ -4,20 +4,11 @@ const os = require('os');
 const fs = require('fs');
 const {
   activeBrowsers,
-  parseProxy,
   prepareProxyForBrowser,
   isNetworkOrProxyFailure,
-  generateFingerprint,
-  generateTOTP,
-  parseCookies,
   cleanStaleLockFiles,
   dismissFacebookPopups,
-  checkFacebookLoggedIn,
-  waitAndCheckFacebookLoggedIn,
   buildPlaywrightLaunchOptions,
-  humanTypeIntoInput,
-  detectHumanVerificationGate,
-  syncCookiesToApi
 } = require('./playwright-runner');
 const { getOrCreateDeviceProfile, injectDeviceFingerprint } = require('./device-fingerprint');
 const {
@@ -48,7 +39,7 @@ async function stopTask(taskId, extraProfileIds = []) {
 
   for (const pId of pIds) {
     const b = activeBrowsers.get(pId);
-    if (b) {
+    if (b && !b.manualSession) {
       console.log(`[Automation] Dừng và đóng browser cho profile ${pId}`);
       try {
         await b.close().catch(() => {});
@@ -62,40 +53,6 @@ async function stopTask(taskId, extraProfileIds = []) {
   }
 }
 
-
-async function safePageEvaluate(page, fn, ...args) {
-  let retries = 3;
-  while (retries > 0) {
-    try {
-      return await page.evaluate(fn, ...args);
-    } catch (e) {
-      if (e.message && e.message.includes('Execution context was destroyed')) {
-        retries--;
-        if (retries === 0) throw e;
-        await new Promise(r => setTimeout(r, 1000));
-      } else {
-        throw e;
-      }
-    }
-  }
-}
-
-async function safePageEvaluateHandle(page, fn, ...args) {
-  let retries = 3;
-  while (retries > 0) {
-    try {
-      return await page.evaluateHandle(fn, ...args);
-    } catch (e) {
-      if (e.message && e.message.includes('Execution context was destroyed')) {
-        retries--;
-        if (retries === 0) throw e;
-        await new Promise(r => setTimeout(r, 1000));
-      } else {
-        throw e;
-      }
-    }
-  }
-}
 
 async function safeWait(page, ms) {
   try {
@@ -119,6 +76,7 @@ async function logHistory(profileId, actionType, link, message) {
     const apiUrl = process.env.API_URL || 'https://topify.vn/api';
     await fetch(`${apiUrl}/automation-logs`, {
       method: 'POST',
+      signal: AbortSignal.timeout(5000),
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ profileId, actionType, link, message })
     });
@@ -135,355 +93,14 @@ const {
   taskFbPostGroup
 } = require('./automation-actions');
 
-/**
- * Đảm bảo tài khoản đã đăng nhập 100% tự động
- * 1. Tự động nạp Cookie đã lưu vào browser context
- * 2. Nếu Cookie chưa có hoặc hết hạn -> Tự động chạy kịch bản Auto-login (UID, Password, 2FA TOTP)
- */
-async function ensureFacebookAuthenticated(browser, page, accountData, profileId, authContext = {}) {
-  const { authToken, workspaceId } = authContext || {};
-  console.log(`[Automation] Kiểm tra phiên đăng nhập Facebook cho profile ${profileId}...`);
-
-  // Bước 1: Chỉ nạp Cookie từ DB nếu profile Chrome hiện tại CHƯA có c_user VÀ cookie DB có c_user hợp lệ
-  if (accountData?.cookie) {
-    const existingCookies = await browser.cookies('https://www.facebook.com').catch(() => []);
-    const alreadyHasSession = existingCookies.some(c => c.name === 'c_user' && c.value && String(c.value).trim() !== '');
-    const cookiesToInject = parseCookies(accountData.cookie, '.facebook.com');
-    const dbCookieHasSession = cookiesToInject.some(c => c.name === 'c_user' && c.value && String(c.value).trim() !== '');
-    if (!alreadyHasSession && dbCookieHasSession) {
-      console.log(`[Automation] Tự động nạp ${cookiesToInject.length} cookie phiên hợp lệ cho profile ${profileId}...`);
-      try {
-        await browser.addCookies(cookiesToInject);
-      } catch (err) {
-        console.warn(`[Automation] Lỗi khi nạp cookie cho ${profileId}:`, err.message);
-      }
-    } else if (cookiesToInject.length > 0 && !dbCookieHasSession) {
-      console.log(`[Automation] Bỏ qua cookie DB cho profile ${profileId} vì không chứa c_user (giữ nguyên phiên Chrome cục bộ).`);
-    }
-  }
-
-  // Bước 2: Tải trang Facebook với cơ chế tự động thử lại khi mạng chập chờn
-  const loadFacebook = async () => {
-    if (page.url() === 'about:blank' || !page.url().includes('facebook.com')) {
-      await page.goto('https://www.facebook.com/', { waitUntil: 'domcontentloaded', timeout: 40000 });
-    } else {
-      await page.reload({ waitUntil: 'domcontentloaded', timeout: 40000 });
-    }
-  };
-
-  try {
-    await loadFacebook();
-  } catch (loadErr) {
-    if (isNetworkOrProxyFailure(loadErr)) {
-      console.warn(`[Automation] Lỗi tải trang Facebook lần 1 (${loadErr.message}), thử lại sau 2 giây...`);
-      await safeWait(page, 2000);
-      await loadFacebook();
-    } else {
-      throw loadErr;
-    }
-  }
-
-  await safeWait(page, 2000);
-  await dismissFacebookPopups(page);
-
-  // Bước 3: Kiểm tra đã đăng nhập chưa (chờ tối đa 8s nếu mạng proxy chậm chưa hydrate React UI)
-  let isAuthed = await waitAndCheckFacebookLoggedIn(browser, page, 8000);
-  if (isAuthed) {
-    console.log(`[Automation] Profile ${profileId} đã đăng nhập thành công (Session/Cookie hợp lệ).`);
-    await syncCookiesToApi(browser, accountData?.id, authToken, workspaceId);
-    return true;
-  }
-
-  // Bước 4: Nếu chưa đăng nhập, chạy kịch bản Auto-login bằng UID + Password + 2FA
-  const uid = accountData?.uid;
-  const password = accountData?.password;
-
-  if (!uid || !password) {
-    throw new Error(`Profile ${profileId} chưa đăng nhập và không có thông tin UID/Mật khẩu để tự động đăng nhập.`);
-  }
-
-  console.log(`[Automation] Profile ${profileId} chưa có phiên đăng nhập hợp lệ. Bắt đầu Auto-login với UID: ${uid}...`);
-
-  // Xử lý form đăng nhập hoặc CAA Remembered Profile
-  // 1. Kiểm tra nếu hộp thoại mật khẩu đã mở sẵn trên màn hình
-  const passInputDirect = page.locator('input[type="password"], input[name="pass"], #pass').first();
-  const isDirectPassVisible = await passInputDirect.isVisible({ timeout: 2000 }).catch(() => false);
-
-  if (isDirectPassVisible) {
-    console.log(`[Automation] Phát hiện hộp thoại mật khẩu cho tài khoản đã lưu ${uid}, đang nhập mật khẩu...`);
-    await humanTypeIntoInput(page, passInputDirect, password);
-  } else {
-    let emailInput = page.locator('input[name="email"], #email, input[autocomplete="username"]').first();
-    let hasEmail = await emailInput.isVisible({ timeout: 2500 }).catch(() => false);
-
-    // Ưu tiên kiểm tra nút "Continue / Tiếp tục" ở màn hình nhớ tài khoản (CAA) trước
-    if (!hasEmail) {
-      const continueBtn = page.locator(
-        'div[role="button"]:has-text("Continue"), ' +
-        'div[role="button"]:has-text("Tiếp tục"), ' +
-        'button:has-text("Continue"), ' +
-        'button:has-text("Tiếp tục"), ' +
-        'div[aria-label*="Continue"], ' +
-        'div[aria-label*="Tiếp tục"]'
-      ).first();
-
-      if (await continueBtn.isVisible({ timeout: 2000 }).catch(() => false)) {
-        console.log(`[Automation] Phát hiện màn hình tài khoản đã lưu, nhấp "Tiếp tục" cho ${profileId}...`);
-        await continueBtn.click({ force: true });
-        await safeWait(page, 3000);
-        if (await waitAndCheckFacebookLoggedIn(browser, page, 6000)) {
-          console.log(`[Automation] Đăng nhập thành công sau khi bấm Continue cho ${profileId}!`);
-          await syncCookiesToApi(browser, accountData?.id, authToken, workspaceId);
-          return true;
-        }
-        hasEmail = await emailInput.isVisible({ timeout: 2000 }).catch(() => false);
-      }
-    }
-
-    if (!hasEmail && !(await passInputDirect.isVisible({ timeout: 1000 }).catch(() => false))) {
-      const otherProfileBtn = page.locator(
-        'div[role="button"]:has-text("Use another profile"), ' +
-        'div[role="button"]:has-text("Dùng trang cá nhân khác"), ' +
-        'div[role="button"]:has-text("Đăng nhập bằng tài khoản khác"), ' +
-        'div[aria-label*="another profile"], ' +
-        'div[aria-label*="trang cá nhân khác"]'
-      ).first();
-
-      if (await otherProfileBtn.isVisible({ timeout: 2000 }).catch(() => false)) {
-        console.log(`[Automation] Nhấp "Dùng trang cá nhân khác" cho profile ${profileId}...`);
-        await otherProfileBtn.click();
-        await page.waitForSelector('input[name="email"], #email, input[autocomplete="username"], input[type="password"], input[name="pass"]', { timeout: 8000 }).catch(() => {});
-        hasEmail = await emailInput.isVisible({ timeout: 2500 }).catch(() => false);
-      }
-    }
-
-    if (hasEmail) {
-      console.log(`[Automation] Điền tài khoản và mật khẩu cho UID ${uid}...`);
-      await humanTypeIntoInput(page, emailInput, uid);
-      await safeWait(page, 450 + Math.random() * 350);
-      const passInput = page.locator('input[type="password"], input[name="pass"], #pass').first();
-      await humanTypeIntoInput(page, passInput, password);
-    } else if (await passInputDirect.isVisible({ timeout: 1500 }).catch(() => false)) {
-      console.log(`[Automation] Điền mật khẩu vào form đã nhớ UID cho ${uid}...`);
-      await humanTypeIntoInput(page, passInputDirect, password);
-    } else {
-      await page.goto('https://www.facebook.com/login/', { waitUntil: 'domcontentloaded', timeout: 30000 });
-      await page.waitForSelector('input[name="email"], #email, input[autocomplete="username"], input[type="password"], input[name="pass"]', { timeout: 10000 }).catch(() => {});
-      await safeWait(page, 1500);
-
-      if (await waitAndCheckFacebookLoggedIn(browser, page, 5000)) {
-        console.log(`[Automation] Đã tự động đăng nhập khi mở /login cho ${profileId}!`);
-        await syncCookiesToApi(browser, accountData?.id, authToken, workspaceId);
-        return true;
-      }
-
-      emailInput = page.locator('input[name="email"], #email, input[autocomplete="username"]').first();
-      if (await emailInput.isVisible({ timeout: 4000 }).catch(() => false)) {
-        await humanTypeIntoInput(page, emailInput, uid);
-        await safeWait(page, 450 + Math.random() * 350);
-        const passInput = page.locator('input[type="password"], input[name="pass"], #pass').first();
-        await humanTypeIntoInput(page, passInput, password);
-      } else if (await passInputDirect.isVisible({ timeout: 2000 }).catch(() => false)) {
-        await humanTypeIntoInput(page, passInputDirect, password);
-      } else if (page.url().includes('checkpoint')) {
-        throw new Error(`Tài khoản ${uid} đang bị Checkpoint trên Facebook.`);
-      } else {
-        throw new Error(`Không tìm thấy form đăng nhập Facebook cho profile ${profileId} (URL: ${page.url()})`);
-      }
-    }
-  }
-
-  await safeWait(page, 700 + Math.random() * 350);
-
-  // Bấm nút đăng nhập
-  const submitBtn = page.locator(
-    'button[name="login"], ' +
-    'button[type="submit"], ' +
-    'button[data-loginbutton="true"], ' +
-    '[data-testid="royal_login_button"], ' +
-    '#loginbutton, ' +
-    'button:has-text("Đăng nhập"), ' +
-    'button:has-text("Log in"), ' +
-    'button:has-text("Log In"), ' +
-    'div[role="button"]:has-text("Đăng nhập"), ' +
-    'div[role="button"]:has-text("Log In")'
-  ).first();
-
-  if (await submitBtn.isVisible({ timeout: 1500 }).catch(() => false)) {
-    await submitBtn.click({ timeout: 5000 }).catch(() => {
-      submitBtn.click({ force: true }).catch(() => {});
-    });
-  } else {
-    await page.keyboard.press('Enter');
-  }
-
-  await safeWait(page, 4500);
-
-  const postSubmitGate = await detectHumanVerificationGate(page);
-  if (postSubmitGate.isBlockedByCaptcha) {
-    throw new Error(`Tài khoản ${uid} bị Facebook yêu cầu xác minh CAPTCHA / bảo mật (${postSubmitGate.url}). Hãy mở ở mục Tài khoản Facebook để tự xác minh.`);
-  }
-
-  // Kiểm tra lỗi đăng nhập
-  const loginError = await safePageEvaluate(page, () => {
-    // Only check for login errors if we are still on the login page or a login failure page
-    const url = window.location.href;
-    if (!url.includes('login') && !url.includes('recover')) return false;
-
-    // Check specific error containers on the login page
-    const errorContainers = document.querySelectorAll('#error_box, ._9ay7, ._4rbf, [role="alert"]');
-    for (const el of errorContainers) {
-      const text = el.innerText.toLowerCase();
-      if (text.includes('không kết nối với tài khoản nào') || 
-          text.includes('không chính xác') ||
-          text.includes('the password that you') ||
-          text.includes('find your account') ||
-          text.includes('sai mật khẩu') ||
-          text.includes('mật khẩu không đúng')) {
-        return true;
-      }
-    }
-    return false;
-  });
-
-  if (loginError) {
-    throw new Error(`Sai tài khoản hoặc mật khẩu cho UID ${uid}`);
-  }
-
-  // Xử lý 2FA nếu có yêu cầu
-  const pageText = await safePageEvaluate(page, () => document.body ? document.body.innerText : '');
-  const isTwoFactor = page.url().includes('two_step_verification') ||
-                      page.url().includes('two_factor') ||
-                      page.url().includes('checkpoint') ||
-                      pageText.includes('two-factor') ||
-                      pageText.includes('6-digit code') ||
-                      pageText.includes('authentication app') ||
-                      pageText.includes('Xác thực hai yếu tố') ||
-                      pageText.includes('Xác thực 2 yếu tố') ||
-                      pageText.includes('Nhập mã');
-
-  if (isTwoFactor) {
-    const twoFactorGate = await detectHumanVerificationGate(page);
-    if (twoFactorGate.isBlockedByCaptcha) {
-      throw new Error(`Tài khoản ${uid} bị Facebook yêu cầu xác minh CAPTCHA ở bước 2FA (${twoFactorGate.url}). Hãy mở ở mục Tài khoản Facebook để tự xác minh.`);
-    }
-
-    if (!accountData.twoFactorCode) {
-      throw new Error(`Tài khoản ${uid} yêu cầu mã 2FA nhưng chưa cấu hình 2FA Secret Key.`);
-    }
-
-    const curCookies = await browser.cookies('https://www.facebook.com').catch(() => []);
-    const alreadyHasSessionAfterCaptcha = curCookies.some(c => c.name === 'c_user' && c.value);
-
-    if (!alreadyHasSessionAfterCaptcha && !page.url().includes('remember_browser')) {
-      console.log(`[Automation] Đang sinh mã 2FA TOTP cho UID ${uid}...`);
-      const token = await generateTOTP(accountData.twoFactorCode);
-      console.log(`[Automation] Mã 2FA sinh thành công: ${token}, đang nhập vào form xác thực...`);
-
-      const codeInput = page.locator(
-        'input[type="text"]:not([disabled]):not([aria-busy="true"]):visible, ' +
-        'input[type="tel"]:not([disabled]):not([aria-busy="true"]):visible, ' +
-        'input[type="number"]:not([disabled]):not([aria-busy="true"]):visible, ' +
-        'input[inputmode="numeric"]:not([disabled]):not([aria-busy="true"]):visible, ' +
-        'input[autocomplete="one-time-code"]:not([disabled]):not([aria-busy="true"]):visible, ' +
-        '#approvals_code:not([disabled]):visible, ' +
-        'input[name="approvals_code"]:not([disabled]):visible'
-      ).first();
-
-      let found2FA = await codeInput.isVisible({ timeout: 8000 }).catch(() => false);
-      let filledViaLocator = false;
-      if (found2FA && await codeInput.isEnabled({ timeout: 1500 }).catch(() => false)) {
-        await codeInput.fill(token, { timeout: 6000 }).then(() => { filledViaLocator = true; }).catch(() => {});
-      }
-      if (!filledViaLocator && !page.url().includes('remember_browser')) {
-        // Fallback JS evaluate cho form React 2FA mới
-        found2FA = await safePageEvaluate(page, (totpCode) => {
-          const candidates = Array.from(document.querySelectorAll('input')).filter(el => {
-            if (el.disabled || el.getAttribute('aria-busy') === 'true') return false;
-            const rect = el.getBoundingClientRect();
-            const style = window.getComputedStyle(el);
-            const isHidden = el.type === 'hidden' || el.type === 'submit' || el.type === 'checkbox' || el.type === 'radio';
-            return !isHidden && rect.width > 0 && rect.height > 0 && style.display !== 'none' && style.visibility !== 'hidden';
-          });
-          if (candidates.length === 0) return false;
-          const target = candidates[0];
-          if (target.value && target.value.trim() === totpCode) return true;
-          target.focus();
-          const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
-          setter.call(target, totpCode);
-          target.dispatchEvent(new Event('input', { bubbles: true }));
-          target.dispatchEvent(new Event('change', { bubbles: true }));
-          return true;
-        }, token).catch(() => false);
-      }
-
-      if (found2FA && !page.url().includes('remember_browser')) {
-        await safeWait(page, 500);
-        const continue2FA = page.locator(
-          'div[role="button"]:has-text("Continue"):visible, ' +
-          'div[role="button"]:has-text("Tiếp tục"):visible, ' +
-          'button:has-text("Continue"):visible, ' +
-          'button:has-text("Tiếp tục"):visible, ' +
-          'button:has-text("Submit"):visible, ' +
-          'button:has-text("Xác nhận"):visible, ' +
-          '#checkpointSubmitButton:visible, ' +
-          'button[type="submit"]:visible'
-        ).first();
-
-        if (await continue2FA.isVisible({ timeout: 3000 }).catch(() => false)) {
-          await continue2FA.click({ force: true }).catch(() => {});
-        } else {
-          await page.keyboard.press('Enter').catch(() => {});
-        }
-        await safeWait(page, 6000);
-      }
-    } else if (page.url().includes('remember_browser')) {
-      await safeWait(page, 3000);
-    }
-  }
-
-  // Xử lý nút "Lưu trình duyệt" (Save Browser) và Checkpoint dismiss
-  await dismissFacebookPopups(page);
-  try {
-    const trustBtn = page.locator(
-      'div[role="button"]:has-text("Trust this device"):visible, ' +
-      'button:has-text("Trust this device"):visible, ' +
-      'div[role="button"]:has-text("Tin cậy thiết bị"):visible, ' +
-      'button:has-text("Tin cậy thiết bị"):visible, ' +
-      'div[role="button"]:has-text("Continue"):visible, ' +
-      'div[role="button"]:has-text("Tiếp tục"):visible, ' +
-      'button:has-text("Save Browser"):visible, ' +
-      'button:has-text("Lưu trình duyệt"):visible, ' +
-      'button[value="OK"]:visible, ' +
-      '#checkpointSubmitButton:visible'
-    ).first();
-    if (await trustBtn.isVisible({ timeout: 3000 }).catch(() => false)) {
-      await trustBtn.click({ force: true });
-      await safeWait(page, 3000);
-    }
-  } catch (e) {}
-
-  await dismissFacebookPopups(page);
-  await safeWait(page, 2000);
-
-  // Xác nhận lại lần cuối (chờ tối đa 8s qua proxy trước khi kết luận)
-  const finalCheck = await waitAndCheckFacebookLoggedIn(browser, page, 8000);
-  if (!finalCheck) {
-    if (page.url().includes('checkpoint') && !page.url().includes('checkpoint/601051028565049')) {
-      throw new Error(`Tài khoản ${uid} bị Checkpoint bởi Facebook.`);
-    }
-    throw new Error(`Đăng nhập tự động chưa hoàn tất cho UID ${uid} (URL hiện tại: ${page.url()}). Vui lòng mở lại ở mục Tài khoản Facebook để xác minh.`);
-  }
-
-  console.log(`[Automation] Auto-login thành công cho ${profileId}! Đồng bộ cookie phiên mới...`);
-  await syncCookiesToApi(browser, accountData?.id, authToken, workspaceId);
-  return true;
-}
+const health = require('./facebook-health');
 
 async function runAutomationStub(profileId, actionType, config, accountData, authContext = {}) {
   const safeProfileId = accountData?.profileId || profileId || (accountData?.uid ? `profile_${accountData.uid}` : `profile_${accountData?.id || Date.now()}`);
   let browser = activeBrowsers.get(safeProfileId);
-  let isNewBrowser = false;
+  if (browser?.manualSession) return { success: false, profileId, skipped: true, error: 'Hồ sơ đang mở thủ công. Hãy đóng cửa sổ khi hoàn tất.' };
+  let interrupted;
+  let result;
 
   try {
     const userDataDir = path.join(os.homedir(), '.autopost', 'profiles', safeProfileId);
@@ -551,7 +168,7 @@ async function runAutomationStub(profileId, actionType, config, accountData, aut
         if (currentProxyToUse) {
           console.error('[Automation] Khởi động với proxy thất bại:', launchErr.message);
           cleanStaleLockFiles(userDataDir);
-          throw new Error(`Không thể khởi động trình duyệt qua proxy [${currentProxyToUse}]: ${launchErr.message}. Vui lòng kiểm tra lại proxy.`);
+          throw new Error('Không thể khởi động trình duyệt qua proxy.');
         } else {
           throw launchErr;
         }
@@ -569,7 +186,6 @@ async function runAutomationStub(profileId, actionType, config, accountData, aut
         activeBrowsers.delete(safeProfileId);
       });
       activeBrowsers.set(safeProfileId, browser);
-      isNewBrowser = true;
     }
 
     console.log(`[Automation] Starting task ${actionType} for profile ${safeProfileId}`);
@@ -578,24 +194,18 @@ async function runAutomationStub(profileId, actionType, config, accountData, aut
     let page = pages.find(p => p.url().includes('facebook.com') && !p.isClosed()) || (pages.length > 0 ? pages[0] : await browser.newPage());
     await page.bringToFront();
     
-    // TỰ ĐỘNG ĐĂNG NHẬP / NẠP COOKIE TRƯỚC KHI THỰC HIỆN TÁC VỤ
-    try {
-      await ensureFacebookAuthenticated(browser, page, accountData, safeProfileId, authContext);
-    } catch (authErr) {
-      const isProxyFailure = isNetworkOrProxyFailure(authErr);
-
-      if (browser.proxyConfigStr && isProxyFailure) {
-        console.warn(`[Automation] Proxy gặp sự cố khi xác thực (${authErr.message}), thử lại 1 lần...`);
-        await safeWait(page, 3000);
-        try {
-          await ensureFacebookAuthenticated(browser, page, accountData, safeProfileId, authContext);
-        } catch (retryErr) {
-          throw new Error(`Proxy [${browser.proxyConfigStr}] không kết nối được hoặc timeout khi đăng nhập. Dừng tác vụ để bảo vệ an toàn cho tài khoản.`);
-        }
-      } else {
-        throw authErr;
+    // Scheduled work must never submit credentials or retry a challenge.
+    await health.verifySession(browser, page, accountData);
+    page.on('framenavigated', frame => {
+      if (frame !== page.mainFrame() || interrupted) return;
+      const status = health.gateFromUrl(frame.url());
+      if (status) {
+        interrupted = health.hold(status);
+        page.close().catch(() => {});
       }
-    }
+    });
+    const shouldStop = config.checkStop;
+    config.checkStop = () => Boolean(interrupted || shouldStop?.());
 
     // Đóng các tab rác (about:blank, chrome://...) chỉ giữ lại tab Facebook chính
     for (const p of browser.pages()) {
@@ -608,60 +218,70 @@ async function runAutomationStub(profileId, actionType, config, accountData, aut
     }
     await page.bringToFront();
 
-    switch (actionType) {
-      case 'fb_farm_reels':
-        await taskFbFarmReels(page, config, safeProfileId);
-        break;
-      case 'fb_buff_post': {
-        const buffRes = await taskFbBuffPost(page, config, safeProfileId);
-        console.log(`[Automation] Hoàn thành fb_buff_post cho ${safeProfileId}:`, buffRes);
-        return {
-          success: Boolean(buffRes?.success),
-          profileId: safeProfileId,
-          message: buffRes?.commentSkipped ? 'Bỏ qua bình luận vì chưa có nội dung phù hợp' : buffRes?.alreadyLiked ? 'Bài viết đã được thích từ trước' : 'Hoạt động thành công',
-          liked: Boolean(buffRes?.liked),
-          alreadyLiked: Boolean(buffRes?.alreadyLiked),
-          commented: Boolean(buffRes?.commented),
-          shared: Boolean(buffRes?.shared),
-        };
+    const perform = async () => {
+      switch (actionType) {
+        case 'fb_farm_reels':
+          await taskFbFarmReels(page, config, safeProfileId);
+          break;
+        case 'fb_buff_post': {
+          const buffRes = await taskFbBuffPost(page, config, safeProfileId);
+          console.log(`[Automation] Hoàn thành fb_buff_post cho ${safeProfileId}:`, buffRes);
+          return {
+            success: Boolean(buffRes?.success),
+            profileId: safeProfileId,
+            message: buffRes?.commentSkipped ? 'Bỏ qua bình luận vì chưa có nội dung phù hợp' : buffRes?.alreadyLiked ? 'Bài viết đã được thích từ trước' : 'Hoạt động thành công',
+            liked: Boolean(buffRes?.liked),
+            alreadyLiked: Boolean(buffRes?.alreadyLiked),
+            commented: Boolean(buffRes?.commented),
+            shared: Boolean(buffRes?.shared),
+          };
+        }
+        case 'fb_auto_posts_interact': {
+          const interactRes = await taskFbAutoPostsInteract(page, config, safeProfileId);
+          console.log(`[Automation] Hoàn thành fb_auto_posts_interact cho ${safeProfileId}:`, interactRes);
+          return {
+            success: Boolean(interactRes?.success),
+            profileId: safeProfileId,
+            alreadyInteracted: Boolean(interactRes?.alreadyInteracted),
+            needsReview: Boolean(interactRes?.needsReview),
+            message: interactRes?.success ? 'Đã xác nhận tương tác' : 'Chưa xác nhận được tương tác',
+            totalLikesDone: interactRes?.totalLikesDone || 0,
+            totalCommentsDone: interactRes?.totalCommentsDone || 0,
+            totalCost: interactRes?.totalCost || 0,
+          };
+        }
+        case 'fb_auto_interact':
+          await taskFbAutoInteract(page, config, safeProfileId);
+          break;
+        case 'fb_add_friends_group':
+          await taskFbAddFriendsGroup(page, config, safeProfileId);
+          break;
+        case 'fb_invite_to_group':
+          await taskFbInviteToGroup(page, config, safeProfileId);
+          break;
+        case 'fb_post_group':
+          await taskFbPostGroup(page, config, safeProfileId);
+          break;
+        default:
+          console.warn(`[Automation] Unknown task type: ${actionType}`);
+          await safeWait(page, 2000);
       }
-      case 'fb_auto_posts_interact': {
-        const interactRes = await taskFbAutoPostsInteract(page, config, safeProfileId);
-        console.log(`[Automation] Hoàn thành fb_auto_posts_interact cho ${safeProfileId}:`, interactRes);
-        return {
-          success: Boolean(interactRes?.success),
-          profileId: safeProfileId,
-          alreadyInteracted: Boolean(interactRes?.alreadyInteracted),
-          needsReview: Boolean(interactRes?.needsReview),
-          message: interactRes?.success ? 'Đã xác nhận tương tác' : 'Chưa xác nhận được tương tác',
-          totalLikesDone: interactRes?.totalLikesDone || 0,
-          totalCommentsDone: interactRes?.totalCommentsDone || 0,
-          totalCost: interactRes?.totalCost || 0,
-        };
-      }
-      case 'fb_auto_interact':
-        await taskFbAutoInteract(page, config, safeProfileId);
-        break;
-      case 'fb_add_friends_group':
-        await taskFbAddFriendsGroup(page, config, safeProfileId);
-        break;
-      case 'fb_invite_to_group':
-        await taskFbInviteToGroup(page, config, safeProfileId);
-        break;
-      case 'fb_post_group':
-        await taskFbPostGroup(page, config, safeProfileId);
-        break;
-      default:
-        console.warn(`[Automation] Unknown task type: ${actionType}`);
-        await safeWait(page, 2000);
-    }
-    
-    console.log(`[Automation] Finished action for ${safeProfileId}`);
-    return { success: true, profileId: safeProfileId, message: 'Hoạt động thành công' };
+
+      console.log(`[Automation] Finished action for ${safeProfileId}`);
+      return { success: true, profileId: safeProfileId, message: 'Hoạt động thành công' };
+    };
+    result = await perform();
+    if (interrupted) throw Object.assign(interrupted, { partial: result });
+    if (!page.isClosed()) await health.checkGate(page);
+    return result;
   } catch (error) {
-    console.error(`[Automation] Error for profile ${safeProfileId}:`, error);
-    await logHistory(safeProfileId, actionType, '', `Lỗi: ${error.message}`);
-    return { success: false, profileId: safeProfileId, error: error.message };
+    const reason = interrupted || error;
+    if (reason.accountStatus) await health.reportHold(accountData, reason.accountStatus, authContext);
+    const message = reason.healthError ? reason.message : isNetworkOrProxyFailure(reason)
+      ? 'Mất kết nối mạng hoặc proxy. Đã dừng lượt này.' : 'Không hoàn thành tác vụ. Hãy kiểm tra trình duyệt.';
+    await logHistory(safeProfileId, actionType, '', message);
+    return { ...result, ...error.partial, success: false, profileId: safeProfileId, error: message,
+      accountStatus: reason.accountStatus, skipped: !!reason.healthError || isNetworkOrProxyFailure(reason) };
   } finally {
     console.log(`[Automation] Xong task cho ${safeProfileId}, tiến hành đóng trình duyệt...`);
     if (browser) {
@@ -803,7 +423,17 @@ async function startAutomationTask(taskData) {
           checkStop: () => stopFlags.has(taskId),
           onProgress: handleTaskProgress,
         };
-        return await runAutomationStub(profileId, actionType, profileConfig, accData, { authToken, workspaceId });
+        try {
+          return await health.exclusive(accData?.profileId, async () => {
+            const auth = { authToken, workspaceId };
+            await health.preflight(accData, auth);
+            if (stopFlags.has(taskId)) return { success: false, profileId, error: 'Task stopped by user' };
+            return runAutomationStub(profileId, actionType, profileConfig, accData, auth);
+          });
+        } catch (err) {
+          return { success: false, profileId, skipped: true, accountStatus: err.accountStatus,
+            error: err.healthError ? err.message : 'Không thể kiểm tra hồ sơ.' };
+        }
       });
 
       const chunkResults = await Promise.all(promises);
@@ -818,8 +448,10 @@ async function startAutomationTask(taskData) {
     const totalLikesExecuted = results.reduce((sum, r) => sum + (r.totalLikesDone || 0), 0);
     const totalCommentsExecuted = results.reduce((sum, r) => sum + (r.totalCommentsDone || 0), 0);
 
+    const allSkipped = results.length > 0 && results.every(r => r.skipped);
     return {
-      success: true,
+      success: !allSkipped,
+      ...(allSkipped && { error: results[0].error }),
       results,
       totalLikesExecuted: Math.max(totalLikesExecuted, globalLikesDone),
       totalCommentsExecuted: Math.max(totalCommentsExecuted, globalCommentsDone),
@@ -1107,7 +739,7 @@ async function scanFacebookPostsLocal({
   targetUrl,
   limit = 5,
   maxAgeHours = DEFAULT_MAX_POST_AGE_HOURS,
-  accounts = [],
+  accounts = [], authToken, workspaceId,
 } = {}) {
   const navUrl = buildScanNavigationUrl(targetUrl);
   if (!navUrl) {
@@ -1118,15 +750,20 @@ async function scanFacebookPostsLocal({
   console.log(`[LocalScan] Bắt đầu quét bài viết cục bộ (<= ${resolvedMaxAgeHours}h) cho: ${navUrl}`);
 
   const liveAccounts = Array.isArray(accounts)
-    ? accounts.filter(a => a && (a.status === 'LIVE' || a.status === 'ACTIVE'))
+    ? accounts.filter(a => a && a.status === 'LIVE')
     : [];
   const profileId = a => a.profileId || a.id || (a.uid ? 'profile_' + a.uid : '');
-  const chosen = liveAccounts.find(a => activeBrowsers.has(profileId(a)))
-    || liveAccounts.find(a => {
+  const available = liveAccounts.filter(a => !activeBrowsers.get(profileId(a))?.manualSession);
+  const chosen = available.find(a => activeBrowsers.has(profileId(a)))
+    || available.find(a => {
       const id = profileId(a);
       return id && /^[a-z0-9_-]+$/i.test(id) && fs.existsSync(path.join(os.homedir(), '.autopost', 'profiles', id));
     });
-  const session = chosen && await scanProfile(chosen, navUrl, limit, resolvedMaxAgeHours);
+  const session = chosen && await health.exclusive(chosen.profileId, async () => {
+    const auth = { authToken, workspaceId };
+    await health.preflight(chosen, auth);
+    return scanProfile(chosen, navUrl, limit, resolvedMaxAgeHours, auth);
+  }).catch(err => ({ success: false, posts: [], error: err.healthError ? err.message : 'Không đọc được hồ sơ.' }));
   if (session?.success) return session;
   const result = await scanPublic(navUrl, limit, resolvedMaxAgeHours);
   return result || session || { success: false, posts: [], error: 'Không đọc được bài công khai hoặc phiên đăng nhập.' };
@@ -1178,7 +815,7 @@ async function scanPublic(navUrl, limit, resolvedMaxAgeHours) {
   return anonymousResult;
 }
 
-async function scanProfile(chosenAcc, navUrl, limit, resolvedMaxAgeHours) {
+async function scanProfile(chosenAcc, navUrl, limit, resolvedMaxAgeHours, auth) {
   const safeProfileId = chosenAcc.profileId || chosenAcc.id || (chosenAcc.uid ? `profile_${chosenAcc.uid}` : `profile_${Date.now()}`);
   let browser = activeBrowsers.get(safeProfileId);
   let openedTempBrowser = false;
@@ -1223,19 +860,19 @@ async function scanProfile(chosenAcc, navUrl, limit, resolvedMaxAgeHours) {
       await injectDeviceFingerprint(browser, deviceProfile);
     }
 
-    const cookies = await browser.cookies('https://www.facebook.com');
-    if (!cookies.some(c => c.name === 'c_user' && c.value)) return null;
+    if (!openedTempBrowser && (browser.proxyConfigStr || '') !== (chosenAcc.proxy || '')) return null;
+    await health.identity(browser, chosenAcc);
     const page = await browser.newPage();
     try {
-      await page.goto(navUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
+      const response = await page.goto(navUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
+      if (!response?.ok()) return null;
       await safeWait(page, 2500);
+      await health.checkGate(page);
+      await health.identity(browser, chosenAcc);
       await dismissFacebookPopups(page);
 
-      if (page.url().includes('/login') || page.url().includes('checkpoint')) {
-        return { success: false, posts: [], error: 'Tài khoản chưa đăng nhập được để xem Group này.' };
-      }
-
       const res = await extractPostsFromLoadedPage(page, navUrl, limit, resolvedMaxAgeHours);
+      await health.checkGate(page);
       if (res.posts.length > 0) {
         console.log(`[LocalScan] ✅ Quét thành công ${res.posts.length} bài trong ${resolvedMaxAgeHours}h qua profile [${safeProfileId}].`);
         return {
@@ -1253,8 +890,8 @@ async function scanProfile(chosenAcc, navUrl, limit, resolvedMaxAgeHours) {
       await page.close().catch(() => {});
     }
   } catch (err) {
-    console.warn('[LocalScan] Lỗi phiên cục bộ:', err.message);
-    return { success: false, posts: [], error: err.message };
+    if (err.accountStatus) await health.reportHold(chosenAcc, err.accountStatus, auth);
+    return { success: false, posts: [], error: err.healthError ? err.message : 'Không thể kết nối phiên Facebook.' };
   } finally {
     if (openedTempBrowser && browser) {
       const cleanup = browser._proxyCleanup;

@@ -3,7 +3,8 @@ const path = require('path');
 const fs = require('fs');
 const os = require('os');
 const { execSync } = require('child_process');
-const { runPlaywrightLogin, activeBrowsers, latestScreenshots } = require('./playwright-runner');
+const { manualSession } = require('./facebook-health');
+const { activeBrowsers, latestScreenshots } = require('./playwright-runner');
 const { startAutomationTask, stopTask, getRunningTasks, scanFacebookPostsLocal } = require('./automation-runner');
 
 // Đăng ký custom protocol topify:// cho desktop deep linking (OAuth callback, etc.)
@@ -275,12 +276,9 @@ app.on('window-all-closed', function () {
 // Lắng nghe sự kiện từ giao diện Web
 ipcMain.handle('run-facebook-login', async (event, accountData) => {
   try {
-    console.log('[Electron IPC] Nhận yêu cầu login FB cho UID:', accountData.uid);
-    const result = await runPlaywrightLogin(accountData);
-    return result;
+    return await manualSession(accountData);
   } catch (error) {
-    console.error('[Electron IPC] Lỗi:', error.message);
-    return { success: false, error: error.message };
+    return { success: false, error: error.healthError ? error.message : 'Không truy cập được Facebook. Hãy kiểm tra trình duyệt và kết nối proxy.' };
   }
 });
 
@@ -342,6 +340,10 @@ ipcMain.handle('get-active-browsers', async () => {
   try {
     const list = [];
     for (const [profileId, browser] of activeBrowsers.entries()) {
+      if (browser.manualSession) {
+        list.push({ profileId, status: 'RUNNING', title: 'Phiên đăng nhập thủ công', screenshot: null, url: '' });
+        continue;
+      }
       let cached = latestScreenshots ? latestScreenshots.get(profileId) : null;
       let screenshot = cached?.screenshot || null;
       let url = cached?.url || '';
@@ -401,7 +403,7 @@ ipcMain.handle('close-active-browser', async (event, profileId) => {
 });
 
 // Tự động tải video, đóng dấu Watermark và Đăng bài lên Facebook Group bằng các profile cục bộ
-ipcMain.handle('post-facebook-group', async (event, { videoUrl, groupUrl, caption, watermarkText, accounts, profileIds }) => {
+ipcMain.handle('post-facebook-group', async (event, { videoUrl, groupUrl, caption, watermarkText, accounts, profileIds, authToken, workspaceId }) => {
   let rawVideoPath = '';
   let finalVideoPath = '';
   
@@ -499,7 +501,7 @@ ipcMain.handle('post-facebook-group', async (event, { videoUrl, groupUrl, captio
     
     const taskRes = await startAutomationTask({
       taskId: `autopost-group-${Date.now()}`,
-      actionType: 'fb_post_group',
+      actionType: 'fb_post_group', authToken, workspaceId,
       profileIds,
       accounts: accounts || [],
       config: {

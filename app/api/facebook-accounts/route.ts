@@ -20,11 +20,9 @@ export async function GET(req: NextRequest) {
       } else if (wsParam !== 'all' && userWorkspaceId) {
         where.workspaceId = userWorkspaceId;
       }
-    } else if (userWorkspaceId) {
-      where.OR = [
-        { workspaceId: userWorkspaceId },
-        { workspaceId: null }
-      ];
+    } else {
+      if (!userWorkspaceId) return NextResponse.json({ error: 'Workspace required' }, { status: 403 });
+      where.workspaceId = userWorkspaceId;
     }
 
     const queryOptions: any = {
@@ -66,6 +64,9 @@ export async function POST(req: NextRequest) {
       workspaceId = user?.workspaceId || null;
     }
 
+    if (!workspaceId && session.user.role !== 'SUPER_ADMIN') {
+      return NextResponse.json({ error: 'Workspace required' }, { status: 403 });
+    }
     const lines = rawAccounts.split(/\r?\n/).filter((l: string) => l.trim() !== '');
     const addedAccounts = [];
 
@@ -121,7 +122,7 @@ export async function POST(req: NextRequest) {
           const existing = await prisma.facebookAccount.findFirst({
             where: {
               uid,
-              ...(workspaceId ? { workspaceId } : {})
+              workspaceId
             }
           });
 
@@ -133,8 +134,7 @@ export async function POST(req: NextRequest) {
                 password,
                 twoFactorCode: twoFactorCode || existing.twoFactorCode,
                 cookie: cookie || existing.cookie,
-                proxy: proxyStr || existing.proxy,
-                status: 'LIVE'
+                proxy: proxyStr || existing.proxy
               }
             });
           } else {
@@ -148,7 +148,7 @@ export async function POST(req: NextRequest) {
                 cookie,
                 profileId,
                 proxy: proxyStr,
-                status: 'LIVE',
+                status: 'SESSION_EXPIRED',
                 workspaceId,
               },
             });
@@ -160,7 +160,7 @@ export async function POST(req: NextRequest) {
           addedAccounts.push(account);
         }
       } catch (lineErr) {
-        console.error(`[FB Accounts] Error processing line "${line}":`, lineErr);
+        console.error('[FB Accounts] Import failed for one account');
       }
     }
 
@@ -186,7 +186,8 @@ export async function DELETE(req: NextRequest) {
     }
 
     const userWorkspaceId = (session.user as any).workspaceId;
-    if (session.user.role !== 'SUPER_ADMIN' && userWorkspaceId) {
+    if (session.user.role !== 'SUPER_ADMIN') {
+      if (!userWorkspaceId) return NextResponse.json({ error: 'Workspace required' }, { status: 403 });
       const existing = await prisma.facebookAccount.findFirst({
         where: { id, workspaceId: userWorkspaceId }
       });
@@ -224,7 +225,7 @@ export async function PATCH(req: NextRequest) {
     const dataToUpdate: any = {};
     if (name !== undefined) dataToUpdate.name = name.trim();
     if (password !== undefined) dataToUpdate.password = password.trim();
-    if (twoFactorCode !== undefined) dataToUpdate.twoFactorCode = twoFactorCode.trim() || null;
+    if (twoFactorCode !== undefined) dataToUpdate.twoFactorCode = twoFactorCode?.trim() || null;
     if (proxy !== undefined) {
       dataToUpdate.proxy = proxy === '' ? null : proxy.trim();
     }
@@ -232,12 +233,16 @@ export async function PATCH(req: NextRequest) {
       dataToUpdate.cookie = cookie === '' ? null : cookie.trim();
     }
     if (status !== undefined) {
+      if (status !== 'CHECKPOINT' && status !== 'DEAD') {
+        return NextResponse.json({ error: 'Hãy xác minh phiên đăng nhập trên Desktop để mở lại tài khoản.' }, { status: 409 });
+      }
       dataToUpdate.status = status;
     }
 
     const userWorkspaceId = (session.user as any).workspaceId;
     const where: any = { id: { in: targetIds } };
-    if (session.user.role !== 'SUPER_ADMIN' && userWorkspaceId) {
+    if (session.user.role !== 'SUPER_ADMIN') {
+      if (!userWorkspaceId) return NextResponse.json({ error: 'Workspace required' }, { status: 403 });
       where.workspaceId = userWorkspaceId;
     }
 

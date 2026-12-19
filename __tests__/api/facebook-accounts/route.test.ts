@@ -9,10 +9,11 @@ vi.mock('@/lib/db', () => {
   const mockPrisma = {
     facebookAccount: {
       findMany: vi.fn(),
-      create: vi.fn(),
+      create: vi.fn(), findFirst: vi.fn(), update: vi.fn(),
       delete: vi.fn(),
       updateMany: vi.fn(),
     },
+    user: { findUnique: vi.fn() },
     proxy: {
       findMany: vi.fn(),
     }
@@ -49,7 +50,7 @@ describe('/api/facebook-accounts API', () => {
     });
 
     it('should return list of facebook accounts', async () => {
-      vi.mocked(auth).mockResolvedValue({ user: { id: 'u1' } } as any);
+      vi.mocked(auth).mockResolvedValue({ user: { id: 'u1', role: 'SUPER_ADMIN' } } as any);
       vi.mocked(prisma.facebookAccount.findMany).mockResolvedValue([{ id: 'acc1' }, { id: 'acc2' }] as any);
       
       const req = createRequest('GET', 'http://localhost/api/facebook-accounts');
@@ -61,7 +62,7 @@ describe('/api/facebook-accounts API', () => {
     });
 
     it('should return 500 on db error', async () => {
-      vi.mocked(auth).mockResolvedValue({ user: { id: 'u1' } } as any);
+      vi.mocked(auth).mockResolvedValue({ user: { id: 'u1', role: 'SUPER_ADMIN' } } as any);
       vi.mocked(prisma.facebookAccount.findMany).mockRejectedValue(new Error('db err'));
       
       const req = createRequest('GET', 'http://localhost/api/facebook-accounts');
@@ -72,14 +73,14 @@ describe('/api/facebook-accounts API', () => {
 
   describe('POST', () => {
     it('should return 400 if rawAccounts is missing', async () => {
-      vi.mocked(auth).mockResolvedValue({ user: { id: 'u1' } } as any);
+      vi.mocked(auth).mockResolvedValue({ user: { id: 'u1', role: 'SUPER_ADMIN' } } as any);
       const req = createRequest('POST', 'http://localhost/api/facebook-accounts', {});
       const res = await POST(req);
       expect(res.status).toBe(400);
     });
 
     it('should parse and create accounts with random proxy', async () => {
-      vi.mocked(auth).mockResolvedValue({ user: { id: 'u1' } } as any);
+      vi.mocked(auth).mockResolvedValue({ user: { id: 'u1', role: 'SUPER_ADMIN' } } as any);
       vi.mocked(prisma.proxy.findMany).mockResolvedValue([
         { protocol: 'http', host: '127.0.0.1', port: 8080, username: 'u', password: 'p' }
       ] as any);
@@ -96,19 +97,30 @@ describe('/api/facebook-accounts API', () => {
       
       expect(prisma.facebookAccount.create).toHaveBeenCalledTimes(2);
       expect(getOrGenerateFingerprint).toHaveBeenCalledTimes(2);
+      expect(vi.mocked(prisma.facebookAccount.create).mock.calls[0][0].data.status).toBe('SESSION_EXPIRED');
+    });
+
+    it('preserves an existing hold during import and refuses generic reactivation', async () => {
+      vi.mocked(auth).mockResolvedValue({ user: { id: 'u1', workspaceId: 'w' } } as any);
+      vi.mocked(prisma.facebookAccount.findFirst).mockResolvedValueOnce({ id: 'a', status: 'CHECKPOINT' } as any);
+      vi.mocked(prisma.facebookAccount.update).mockResolvedValueOnce({ id: 'a' } as any);
+      const url = 'http://localhost/api/facebook-accounts';
+      expect((await POST(createRequest('POST', url, { rawAccounts: '42|test' }))).status).toBe(200);
+      expect(vi.mocked(prisma.facebookAccount.update).mock.calls[0][0].data).not.toHaveProperty('status');
+      expect((await PATCH(createRequest('PATCH', url, { id: 'a', status: 'LIVE' }))).status).toBe(409);
     });
   });
 
   describe('DELETE', () => {
     it('should return 400 if id is missing', async () => {
-      vi.mocked(auth).mockResolvedValue({ user: { id: 'u1' } } as any);
+      vi.mocked(auth).mockResolvedValue({ user: { id: 'u1', role: 'SUPER_ADMIN' } } as any);
       const req = createRequest('DELETE', 'http://localhost/api/facebook-accounts');
       const res = await DELETE(req);
       expect(res.status).toBe(400);
     });
 
     it('should delete account successfully', async () => {
-      vi.mocked(auth).mockResolvedValue({ user: { id: 'u1' } } as any);
+      vi.mocked(auth).mockResolvedValue({ user: { id: 'u1', role: 'SUPER_ADMIN' } } as any);
       vi.mocked(prisma.facebookAccount.delete).mockResolvedValue({} as any);
       
       const req = createRequest('DELETE', 'http://localhost/api/facebook-accounts?id=acc1');
@@ -120,7 +132,7 @@ describe('/api/facebook-accounts API', () => {
 
   describe('PATCH', () => {
     it('should return 400 if ids is missing or empty', async () => {
-      vi.mocked(auth).mockResolvedValue({ user: { id: 'u1' } } as any);
+      vi.mocked(auth).mockResolvedValue({ user: { id: 'u1', role: 'SUPER_ADMIN' } } as any);
       
       let req = createRequest('PATCH', 'http://localhost/api/facebook-accounts', { ids: [] });
       let res = await PATCH(req);
@@ -132,7 +144,7 @@ describe('/api/facebook-accounts API', () => {
     });
 
     it('should update proxies for accounts', async () => {
-      vi.mocked(auth).mockResolvedValue({ user: { id: 'u1' } } as any);
+      vi.mocked(auth).mockResolvedValue({ user: { id: 'u1', role: 'SUPER_ADMIN' } } as any);
       vi.mocked(prisma.facebookAccount.updateMany).mockResolvedValue({ count: 2 } as any);
       
       const req = createRequest('PATCH', 'http://localhost/api/facebook-accounts', {

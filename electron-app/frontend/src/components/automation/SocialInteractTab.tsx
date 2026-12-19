@@ -247,12 +247,13 @@ export function SocialInteractTab() {
 
     const selectedAccountsList = task.profileIds
       .map(dbId => accounts.find(a => a.id === dbId || a.profileId === dbId))
-      .filter(Boolean);
+      .filter(a => a?.status === 'LIVE');
 
-    const realProfileIds = task.profileIds.map(dbId => {
-      const acc = accounts.find(a => a.id === dbId || a.profileId === dbId);
-      return acc ? acc.profileId || dbId : dbId;
-    });
+    const realProfileIds = selectedAccountsList.map(a => a!.profileId || a!.id);
+    if (!realProfileIds.length) {
+      toast.warning('Không có tài khoản LIVE trong danh sách đã chọn.');
+      return;
+    }
 
     setRunningTasks(prev => new Set(prev).add(task.id));
     setTasks(prev => prev.map(t => t.id === task.id ? { ...t, status: 'RUNNING' } : t));

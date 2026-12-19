@@ -105,3 +105,10 @@ describe('scheduled Facebook scans', () => {
     }
   });
 });
+
+it('shows skipped accounts without marking the post as processed', () => {
+  const result = scheduleResult({ results: [{ skipped: true, error: 'Facebook yêu cầu xác minh.' }] }, post(1).url);
+  expect(result.message).toContain('Bỏ qua 1 tài khoản. Facebook yêu cầu xác minh.');
+  expect(result.confirmed).toBe(false);
+  expect(result.progress).toEqual({});
+});

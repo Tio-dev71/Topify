@@ -8,7 +8,7 @@ interface FbAccount {
   id: string;
   name: string;
   uid: string | null;
-  status: 'LIVE' | 'CHECKPOINT' | 'DEAD';
+  status: 'LIVE' | 'SESSION_EXPIRED' | 'CHECKPOINT' | 'DEAD';
   profileId: string;
   proxy?: string | null;
   twoFactorCode?: string | null;
@@ -40,7 +40,7 @@ export default function FacebookAccounts() {
     name: '',
     twoFactorCode: '',
     proxy: '',
-    status: 'LIVE' as 'LIVE' | 'CHECKPOINT' | 'DEAD'
+    status: 'LIVE' as 'LIVE' | 'SESSION_EXPIRED' | 'CHECKPOINT' | 'DEAD'
   });
   const [isUpdatingAccount, setIsUpdatingAccount] = useState(false);
   const [copiedField, setCopiedField] = useState<string | null>(null);
@@ -140,7 +140,7 @@ export default function FacebookAccounts() {
         name: editAccountForm.name.trim(),
         twoFactorCode: editAccountForm.twoFactorCode.trim() || null,
         proxy: editAccountForm.proxy.trim() || '',
-        status: editAccountForm.status,
+        ...(editAccountForm.status !== editingAccount.status && { status: editAccountForm.status }),
       });
       toast.success('Đã cập nhật thông tin tài khoản');
       setEditingAccount(null);
@@ -152,53 +152,21 @@ export default function FacebookAccounts() {
     }
   };
 
-  const handleCheckLive = async (id: string) => {
+  const openSession = async (id: string, verifyOnly = false, batch = false) => {
+    const account = accounts.find(a => a.id === id);
+    const run = window.electron?.runFacebookLogin;
+    if (!account || !run) return toast.error('Hãy mở tài khoản trong Topify Desktop.');
     setProcessingId(id);
     try {
-      await api.post('/facebook-accounts/check-live', { id });
-      fetchAccounts();
-      toast.success('Đã kiểm tra trạng thái');
-    } catch (e) {
-      console.error(e);
-      toast.error('Lỗi kiểm tra trạng thái');
+      const { profileId, uid, proxy } = account;
+      const result = await run({ id, profileId, uid, proxy, verifyOnly, batch, ...getElectronAuthContext() });
+      if (result.sessionVerified) toast.success('Đã xác nhận đúng phiên Facebook. Tài khoản đang LIVE. Hãy đóng cửa sổ Facebook để lịch có thể chạy.');
+      else if (!result.success) toast.warning(result.error || 'Chưa xác minh được tài khoản.');
+      else if (!batch) toast.info('Hoàn tất đăng nhập trên Facebook rồi bấm Kiểm tra phiên trong Topify.');
+    } catch {
+      toast.error('Không thể kiểm tra trình duyệt.');
     } finally {
-      setProcessingId(null);
-    }
-  };
-
-  const handleTestLogin = async (id: string) => {
-    setProcessingId(id);
-    try {
-      const accountData = accounts.find((a) => a.id === id);
-      if (!accountData) throw new Error('Không tìm thấy dữ liệu tài khoản');
-
-      // @ts-ignore
-      if (typeof window !== 'undefined' && window.electron && window.electron.isDesktopApp) {
-        // @ts-ignore
-        const result = await window.electron.runFacebookLogin({
-          ...accountData,
-          ...getElectronAuthContext(),
-        });
-        if (result.success) {
-          await api.patch('/facebook-accounts/login', {
-            id,
-            status: 'LIVE',
-            ...(result.cookie ? { cookie: result.cookie } : {})
-          });
-          fetchAccounts();
-          toast.success('Đăng nhập qua Desktop App thành công!');
-        } else if (result.needsManualVerification) {
-          toast.warning(result.error || 'Vui lòng hoàn tất xác minh trên cửa sổ Chrome đang mở.');
-        } else {
-          toast.error(`Lỗi: ${result.error || 'Không thể đăng nhập'}`);
-        }
-      } else {
-        toast.error('Tính năng tự động hoá chỉ hỗ trợ trên Desktop App.');
-      }
-    } catch (e: any) {
-      console.error(e);
-      toast.error(`Lỗi kết nối: ${e.message}`);
-    } finally {
+      if (!batch) await fetchAccounts();
       setProcessingId(null);
     }
   };
@@ -224,10 +192,12 @@ export default function FacebookAccounts() {
     setIsRunningMultiple(true);
 
     for (const id of selectedIds) {
-      await handleTestLogin(id);
+      if (!accounts.some(a => a.id === id && a.status === 'LIVE')) continue;
+      await openSession(id, false, true);
       await new Promise(r => setTimeout(r, 2000)); 
     }
 
+    await fetchAccounts();
     setIsRunningMultiple(false);
     toast.success('Đã chạy xong danh sách tài khoản được chọn!');
   };
@@ -253,21 +223,17 @@ export default function FacebookAccounts() {
   };
 
   const handleCheckLiveSelected = async () => {
-    if (selectedIds.length === 0) return;
     setIsRunningMultiple(true);
-
-    for (const id of selectedIds) {
-      try {
-        await api.post('/facebook-accounts/check-live', { id });
-      } catch (e) {
-        console.error(e);
-      }
-      await new Promise(r => setTimeout(r, 1000));
+    try {
+      const { data } = await api.get<FbAccount[]>('/facebook-accounts');
+      setAccounts(data);
+      const live = data.filter(a => selectedIds.includes(a.id) && a.status === 'LIVE').length;
+      toast.info(`${live}/${selectedIds.length} tài khoản đang LIVE trên máy chủ. Chưa kiểm tra từng phiên trình duyệt.`);
+    } catch {
+      toast.error('Không tải được trạng thái tài khoản.');
+    } finally {
+      setIsRunningMultiple(false);
     }
-
-    setIsRunningMultiple(false);
-    fetchAccounts();
-    toast.success(`Đã kiểm tra live xong ${selectedIds.length} tài khoản!`);
   };
 
   const openProxyModal = async () => {
@@ -416,7 +382,7 @@ export default function FacebookAccounts() {
             ) : (
               <Shield className="w-4 h-4 shrink-0" />
             )}
-            <span>Check live đã chọn</span>
+            <span>Xem trạng thái đã chọn</span>
           </button>
 
           <button
@@ -501,6 +467,9 @@ export default function FacebookAccounts() {
                           <CheckCircle2 className="w-3.5 h-3.5" /> LIVE
                         </span>
                       )}
+                      {acc.status === 'SESSION_EXPIRED' && (
+                        <span className="text-amber-700 text-xs font-semibold">Cần đăng nhập</span>
+                      )}
                       {acc.status === 'CHECKPOINT' && (
                         <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium bg-amber-100 text-amber-700">
                           <AlertCircle className="w-3.5 h-3.5" /> CHECKPOINT
@@ -515,7 +484,7 @@ export default function FacebookAccounts() {
                     <td className="px-6 py-4">
                       {acc.proxy ? (
                         <div className="inline-flex items-center gap-1.5">
-                          <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium bg-purple-100 text-purple-700 max-w-[170px] truncate" title={acc.proxy}>
+                          <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium bg-purple-100 text-purple-700 max-w-[170px] truncate">
                             <Globe className="w-3 h-3 flex-shrink-0" />
                             {acc.proxy.replace(/^https?:\/\//, '').replace(/:.+@/, ':***@')}
                           </span>
@@ -538,11 +507,11 @@ export default function FacebookAccounts() {
                         ) : (
                           <>
                             <button
-                              onClick={() => handleCheckLive(acc.id)}
-                              className="p-2 text-emerald-600 hover:bg-emerald-50 rounded-lg transition-colors"
-                              title="Check Live"
+                              onClick={() => openSession(acc.id, true)}
+                              className="p-2 text-xs whitespace-nowrap text-emerald-600 hover:bg-emerald-50 rounded-lg transition-colors"
+                              title="Kiểm tra phiên"
                             >
-                              <Shield className="w-4 h-4" />
+                              <Shield className="w-4 h-4 inline" /> Kiểm tra phiên
                             </button>
                             {acc.twoFactorCode && (
                               <button
@@ -556,7 +525,7 @@ export default function FacebookAccounts() {
                             {activeBrowserIds.includes(acc.profileId) ? (
                               <div className="flex items-center gap-1">
                                 <button
-                                  onClick={() => handleTestLogin(acc.id)}
+                                  onClick={() => openSession(acc.id)}
                                   className="p-1.5 text-emerald-600 hover:bg-emerald-50 rounded-lg transition-colors flex items-center gap-1 text-xs font-semibold"
                                   title="Đang mở - Bấm để hiện cửa sổ Facebook"
                                 >
@@ -573,7 +542,7 @@ export default function FacebookAccounts() {
                               </div>
                             ) : (
                               <button
-                                onClick={() => handleTestLogin(acc.id)}
+                                onClick={() => openSession(acc.id)}
                                 className="p-2 text-blue-600 hover:bg-blue-50 rounded-lg transition-colors"
                                 title="Mở trình duyệt"
                               >
@@ -778,7 +747,7 @@ export default function FacebookAccounts() {
                     'bg-red-50 text-red-700'
                   }`}>
                     {viewingAccount.status === 'LIVE' ? 'Hoạt động (LIVE)' :
-                     viewingAccount.status === 'CHECKPOINT' ? 'Checkpoint' : 'Đã chết (DEAD)'}
+                     viewingAccount.status === 'SESSION_EXPIRED' ? 'Cần đăng nhập' : viewingAccount.status === 'CHECKPOINT' ? 'Checkpoint' : 'Đã chết (DEAD)'}
                   </span>
                 </div>
                 <div>
@@ -920,7 +889,8 @@ export default function FacebookAccounts() {
                   onChange={e => setEditAccountForm({ ...editAccountForm, status: e.target.value as any })}
                   className="w-full px-3.5 py-2 border border-gray-200 rounded-xl text-[13px] focus:outline-none focus:ring-2 focus:ring-indigo-500"
                 >
-                  <option value="LIVE">Hoạt động (LIVE)</option>
+                  <option value="LIVE" disabled>Hoạt động (Kiểm tra phiên để mở lại)</option>
+                  <option value="SESSION_EXPIRED" disabled>Cần đăng nhập</option>
                   <option value="CHECKPOINT">Checkpoint</option>
                   <option value="DEAD">Đã chết (DEAD)</option>
                 </select>

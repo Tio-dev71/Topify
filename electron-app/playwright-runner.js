@@ -111,7 +111,7 @@ function parseProxy(proxyStr) {
       };
     }
   } catch (e) {
-    console.error('[parseProxy] Failed to parse:', proxyStr, e);
+    console.warn('[parseProxy] Proxy không hợp lệ.');
   }
 
   return null;
@@ -132,10 +132,10 @@ function getStickyProxySlotUser(profileKey) {
 async function prepareProxyForBrowser(proxyString, profileKey = null) {
   if (!proxyString) return { proxyOptions: null, cleanup: null };
   const trimmed = String(proxyString).trim();
-  if (!trimmed) return { proxyOptions: null, cleanup: null };
+  if (!trimmed) throw new Error('Proxy không hợp lệ');
 
   const parsed = parseProxy(trimmed);
-  if (!parsed) return { proxyOptions: null, cleanup: null };
+  if (!parsed) throw new Error('Proxy không hợp lệ');
 
   // Distribute accounts sharing the HAProxy 157.66.100.35:56789 pool onto dedicated sticky slots p01..p20
   let effectiveUsername = parsed.username;
@@ -168,7 +168,7 @@ async function prepareProxyForBrowser(proxyString, profileKey = null) {
         }
       };
     } catch (anonymizeErr) {
-      console.warn('[Proxy] anonymizeProxy error, falling back to direct credentials:', anonymizeErr.message);
+      console.warn('[Proxy] Không tạo được kết nối trung gian.');
     }
   }
 
@@ -631,7 +631,7 @@ async function cleanupExtraTabs(browser, mainPage) {
 }
 
 async function runPlaywrightLogin(accountData) {
-  const { id, uid, password, twoFactorCode, cookie, profileId, proxy, authToken, workspaceId } = accountData;
+  const { id, uid, profileId, proxy } = accountData;
   const safeProfileId = profileId || (uid ? `profile_${String(uid).replace(/[^a-zA-Z0-9]/g, '')}` : `profile_${id || Date.now()}`);
   let browser = activeBrowsers.get(safeProfileId);
 
@@ -708,7 +708,7 @@ async function runPlaywrightLogin(accountData) {
         if (currentProxyToUse) {
           console.error('[Playwright] Khởi động với proxy thất bại:', launchErr.message);
           cleanStaleLockFiles(userDataDir);
-          throw new Error(`Không thể khởi động trình duyệt qua proxy [${currentProxyToUse}]: ${launchErr.message}. Vui lòng kiểm tra lại proxy.`);
+          throw new Error('Không thể khởi động trình duyệt qua proxy.');
         } else {
           throw launchErr;
         }
@@ -734,6 +734,7 @@ async function runPlaywrightLogin(accountData) {
         }
         activeBrowsers.delete(safeProfileId);
       });
+      browser.manualSession = true;
       activeBrowsers.set(safeProfileId, browser);
     }
 
@@ -744,466 +745,14 @@ async function runPlaywrightLogin(accountData) {
     await cleanupExtraTabs(browser, page);
     await page.bringToFront();
 
-    // Chỉ nạp Cookie từ DB nếu profile Chrome hiện tại CHƯA có c_user VÀ cookie DB có c_user hợp lệ
-    if (cookie) {
-      const existingCookies = await browser.cookies('https://www.facebook.com').catch(() => []);
-      const alreadyHasSession = existingCookies.some(c => c.name === 'c_user' && c.value && String(c.value).trim() !== '');
-      const parsedCookies = parseCookies(cookie, '.facebook.com');
-      const dbCookieHasSession = parsedCookies.some(c => c.name === 'c_user' && c.value && String(c.value).trim() !== '');
-      if (!alreadyHasSession && dbCookieHasSession) {
-        console.log(`[Playwright] Nạp ${parsedCookies.length} cookie phiên hợp lệ cho UID ${uid}...`);
-        await browser.addCookies(parsedCookies).catch(e => console.warn('[Playwright] addCookies error:', e.message));
-      } else if (parsedCookies.length > 0 && !dbCookieHasSession) {
-        console.log(`[Playwright] Bỏ qua cookie DB cho UID ${uid} vì không chứa c_user (giữ nguyên phiên Chrome cục bộ).`);
-      }
-    }
-
-    // Điều hướng vào Facebook
-    const navigateToFacebook = async (targetPage, timeout = 35000) => {
-      try {
-        await targetPage.goto('https://www.facebook.com/', { waitUntil: 'domcontentloaded', timeout });
-        await cleanupExtraTabs(browser, targetPage);
-        return true;
-      } catch (err) {
-        return err;
-      }
-    };
-
-    let navResult = await navigateToFacebook(page, 30000);
-    if (navResult !== true) {
-      const isNetFail = isNetworkOrProxyFailure(navResult);
-      console.warn(`[Playwright] Điều hướng lần 1 gặp sự cố (${navResult.message || navResult}).`);
-
-      if (isNetFail) {
-        console.warn(`[Playwright] Thử lại điều hướng Facebook lần 2 qua proxy...`);
-        await page.waitForTimeout(3000);
-        navResult = await navigateToFacebook(page, 40000);
-      }
-
-      if (navResult !== true) {
-        throw new Error(`Không thể kết nối vào Facebook (${navResult.message || navResult}). Vui lòng kiểm tra lại proxy.`);
-      }
-    }
-
-    await page.waitForTimeout(2000);
-    await cleanupExtraTabs(browser, page);
-    await dismissFacebookPopups(page);
-
-    // Kiểm tra xem đã đăng nhập chưa (chờ thêm tối đa 8s nếu mạng proxy chậm chưa render kịp)
-    if (await waitAndCheckFacebookLoggedIn(browser, page, 8000)) {
-      console.log(`[Playwright] Tài khoản ${uid} đã đăng nhập sẵn thành công.`);
-      let cookieStr = '';
-      try {
-        const cookies = await browser.cookies('https://www.facebook.com');
-        if (cookies.some(c => c.name === 'c_user' && c.value)) {
-          cookieStr = cookies.map(c => `${c.name}=${c.value}`).join('; ');
-        }
-      } catch (e) { }
-      await syncCookiesToApi(browser, id, authToken, workspaceId);
-      return { success: true, message: 'Already logged in', ...(cookieStr ? { cookie: cookieStr } : {}) };
-    }
-
-    // Xử lý màn hình đăng nhập hoặc màn hình CAA "Lưu tài khoản" (Saved Profile)
-    // 1. Kiểm tra nếu hộp thoại mật khẩu đã mở sẵn trên màn hình
-    const passInputDirect = page.locator('input[type="password"], input[name="pass"], #pass').first();
-    const isDirectPassVisible = await passInputDirect.isVisible({ timeout: 2000 }).catch(() => false);
-
-    if (isDirectPassVisible) {
-      console.log(`[Playwright] Nhập mật khẩu theo thao tác người thật cho tài khoản đã lưu ${uid}...`);
-      await humanTypeIntoInput(page, passInputDirect, password);
-    }
-
-    let emailInput = page.locator('input[name="email"], #email').first();
-    let hasEmail = !isDirectPassVisible && await emailInput.isVisible({ timeout: 2500 }).catch(() => false);
-
-    if (!hasEmail) {
-      const otherProfileBtn = page.locator(
-        'div[role="button"]:has-text("Use another profile"), ' +
-        'div[role="button"]:has-text("Dùng trang cá nhân khác"), ' +
-        'div[role="button"]:has-text("Đăng nhập bằng tài khoản khác"), ' +
-        'div[aria-label*="another profile"], ' +
-        'div[aria-label*="trang cá nhân khác"]'
-      ).first();
-
-      if (await otherProfileBtn.isVisible({ timeout: 2500 }).catch(() => false)) {
-        console.log('[Playwright] Nhấp "Dùng trang cá nhân khác"...');
-        await otherProfileBtn.click();
-        await page.waitForSelector('input[name="email"], #email, input[name="pass"]', { timeout: 7000 }).catch(() => { });
-        hasEmail = await emailInput.isVisible({ timeout: 2500 }).catch(() => false);
-      }
-    }
-
-    if (hasEmail) {
-      console.log(`[Playwright] Nhập tài khoản và mật khẩu tự nhiên cho UID ${uid}...`);
-      await humanTypeIntoInput(page, emailInput, uid);
-      await page.waitForTimeout(450 + Math.random() * 400);
-      const passInput = page.locator('input[name="pass"], #pass').first();
-      await humanTypeIntoInput(page, passInput, password);
-    } else {
-      const continueBtn = page.locator(
-        'div[role="button"]:has-text("Continue"), ' +
-        'div[role="button"]:has-text("Tiếp tục"), ' +
-        'div[aria-label*="Continue"], ' +
-        'div[aria-label*="Tiếp tục"]'
-      ).first();
-
-      if (await continueBtn.isVisible({ timeout: 2500 }).catch(() => false)) {
-        console.log('[Playwright] Nhấp "Tiếp tục" cho tài khoản đã lưu...');
-        await continueBtn.click().catch(() => { });
-        await page.waitForSelector('input[type="password"], input[name="pass"], #pass', { timeout: 5000 }).catch(() => { });
-        const passInput = page.locator('input[type="password"], input[name="pass"], #pass').first();
-        await humanTypeIntoInput(page, passInput, password);
-      } else {
-        // Fallback: chuyển đến trang login trực tiếp
-        console.log('[Playwright] Chuyển đến facebook.com/login/...');
-        await page.goto('https://www.facebook.com/login/', { waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => { });
-        await page.waitForTimeout(2000);
-        emailInput = page.locator('input[name="email"], #email').first();
-        if (await emailInput.isVisible({ timeout: 5000 }).catch(() => false)) {
-          await humanTypeIntoInput(page, emailInput, uid);
-          await page.waitForTimeout(450 + Math.random() * 400);
-          const passInput = page.locator('input[type="password"], input[name="pass"], #pass').first();
-          await humanTypeIntoInput(page, passInput, password);
-        }
-      }
-    }
-
-    await page.waitForTimeout(700 + Math.random() * 400);
-
-    // Bấm nút đăng nhập (không dùng force: true để sự kiện click tự nhiên)
-    const submitBtn = page.locator(
-      'button[name="login"], ' +
-      'button[type="submit"], ' +
-      'button[data-loginbutton="true"], ' +
-      '[data-testid="royal_login_button"], ' +
-      '#loginbutton, ' +
-      'button:has-text("Đăng nhập"), ' +
-      'button:has-text("Log in"), ' +
-      'button:has-text("Log In")'
-    ).first();
-
-    if (await submitBtn.isVisible({ timeout: 1500 }).catch(() => false)) {
-      await submitBtn.click({ timeout: 5000 }).catch(() => {
-        submitBtn.click({ force: true }).catch(() => { });
-      });
-    } else {
-      if (!page.url().includes('two_step_verification') && !page.url().includes('checkpoint')) {
-        await page.keyboard.press('Enter').catch(() => { });
-      }
-    }
-
-    await page.waitForTimeout(5000);
-
-    // Nếu Facebook bật trang xác minh con người / reCAPTCHA, dừng thao tác tự động ngay để người dùng tự xử lý trên cửa sổ mở sẵn
-    const postSubmitGate = await detectHumanVerificationGate(page);
-    if (postSubmitGate.isBlockedByCaptcha) {
-      await page.bringToFront().catch(() => { });
-      return {
-        success: false,
-        needsManualVerification: true,
-        error: 'Facebook đang yêu cầu xác minh CAPTCHA / bảo mật ("Tôi không phải là người máy"). Vui lòng tự xác minh trên cửa sổ Chrome đang mở.'
-      };
-    }
-
-    // Kiểm tra sai mật khẩu (chỉ tìm trong các khối thông báo lỗi cụ thể để tránh false positive từ bài đăng feed)
-    const loginError = await safePageEvaluate(page, () => {
-      // Các selector thường chứa thông báo lỗi đăng nhập của Facebook
-      const errorContainers = document.querySelectorAll('#error_box, ._9ay7, ._5v-0, ._4rbf, [data-testid="login_error"]');
-      let foundError = false;
-
-      for (const container of errorContainers) {
-        if (!container) continue;
-        const text = container.innerText.toLowerCase();
-        if (
-          text.includes('không kết nối với tài khoản nào') ||
-          text.includes('không chính xác') ||
-          text.includes('the password that you') ||
-          text.includes('find your account') ||
-          text.includes('sai mật khẩu') ||
-          text.includes('mật khẩu không đúng') ||
-          text.includes('không khớp') ||
-          text.includes('nhập sai')
-        ) {
-          foundError = true;
-          break;
-        }
-      }
-      return foundError;
-    });
-
-    if (loginError) {
-      throw new Error('Sai tài khoản hoặc mật khẩu');
-    }
-
-    // Xử lý 2FA (cả dạng modern /two_step_verification lẫn legacy checkpoint)
-    const pageText = await safePageEvaluate(page, () => document.body ? document.body.innerText : '');
-    const isTwoFactor = page.url().includes('two_step_verification') ||
-      page.url().includes('two_factor') ||
-      page.url().includes('checkpoint') ||
-      pageText.includes('two-factor') ||
-      pageText.includes('6-digit code') ||
-      pageText.includes('authentication app') ||
-      pageText.includes('Xác thực hai yếu tố') ||
-      pageText.includes('Xác thực 2 yếu tố') ||
-      pageText.includes('Nhập mã');
-
-    if (isTwoFactor) {
-      const twoFactorGate = await detectHumanVerificationGate(page);
-      if (twoFactorGate.isBlockedByCaptcha) {
-        await page.bringToFront().catch(() => { });
-        return {
-          success: false,
-          needsManualVerification: true,
-          error: 'Trang xác thực 2FA đang bị chặn bởi reCAPTCHA / kiểm tra bảo mật. Vui lòng tự xác minh trên cửa sổ Chrome đang mở.'
-        };
-      }
-
-      if (!twoFactorCode) {
-        throw new Error('Tài khoản yêu cầu mã 2FA nhưng không có Secret Key');
-      }
-
-      console.log(`[Playwright] Tạo mã 2FA TOTP cho UID ${uid}...`);
-      const token = await generateTOTP(twoFactorCode);
-      console.log(`[Playwright] Mã 2FA TOTP đã tạo: ${token}`);
-
-      // Kiểm tra xem đã có cookie c_user chưa
-      let alreadyLoggedIn = false;
-      try {
-        const curCookies = await browser.cookies('https://www.facebook.com');
-        alreadyLoggedIn = curCookies.some(c => c.name === 'c_user');
-      } catch (e) { }
-
-      if (alreadyLoggedIn) {
-        console.log('[Playwright] ✅ Tài khoản đã đăng nhập thành công (phát hiện cookie c_user)!');
-      } else {
-        // Tạo mã TOTP mới nhất để tránh mã cũ bị quá hạn 30s trong thời gian giải captcha
-        const freshToken = await generateTOTP(twoFactorCode);
-        console.log(`[Playwright] Tạo mã 2FA TOTP mới nhất: ${freshToken}`);
-
-        // === DIAGNOSTIC: Log tất cả input trên trang để debug ===
-        await page.waitForTimeout(2000); // Chờ trang 2FA load xong
-        try {
-          const allInputs = await safePageEvaluate(page, () => {
-            const inputs = document.querySelectorAll('input');
-            return Array.from(inputs).map((el, i) => ({
-              index: i,
-              type: el.type,
-              name: el.name,
-              id: el.id,
-              placeholder: el.placeholder,
-              inputmode: el.inputMode,
-              autocomplete: el.autocomplete,
-              ariaLabel: el.getAttribute('aria-label'),
-              dataTestId: el.getAttribute('data-testid'),
-              visible: el.offsetParent !== null,
-              className: el.className.substring(0, 80),
-            }));
-          });
-          console.log(`[Playwright][2FA-DEBUG] Tìm thấy ${allInputs.length} input trên trang:`);
-          allInputs.forEach(inp => {
-            console.log(`  [input #${inp.index}] type="${inp.type}" name="${inp.name}" id="${inp.id}" placeholder="${inp.placeholder}" inputmode="${inp.inputmode}" autocomplete="${inp.autocomplete}" aria-label="${inp.ariaLabel}" data-testid="${inp.dataTestId}" visible=${inp.visible} class="${inp.className}"`);
-          });
-        } catch (debugErr) {
-          console.log('[Playwright][2FA-DEBUG] Lỗi khi log inputs:', debugErr.message);
-        }
-
-        // === Tìm ô nhập 2FA với selector mở rộng (loại trừ input đang disabled/busy khi Facebook đang tự submit) ===
-        const codeInput = page.locator(
-          'input[type="text"]:not([disabled]):not([aria-busy="true"]):visible, ' +
-          'input[type="tel"]:not([disabled]):not([aria-busy="true"]):visible, ' +
-          'input[type="number"]:not([disabled]):not([aria-busy="true"]):visible, ' +
-          'input[inputmode="numeric"]:not([disabled]):not([aria-busy="true"]):visible, ' +
-          'input[autocomplete="one-time-code"]:not([disabled]):not([aria-busy="true"]):visible, ' +
-          '#approvals_code:not([disabled]):visible, ' +
-          'input[name="approvals_code"]:not([disabled]):visible'
-        ).first();
-
-        let found2FAInput = await codeInput.isVisible({ timeout: 10000 }).catch(() => false);
-        let filledByFallback = false;
-
-        // Kiểm tra lại xem trang đã tự chuyển sang remember_browser hoặc đã có cookie c_user chưa
-        const alreadySubmitted2FA = page.url().includes('remember_browser') ||
-          (await browser.cookies('https://www.facebook.com').catch(() => [])).some(c => c.name === 'c_user');
-
-        // === Fallback: Dùng JS evaluate tìm input nếu locator thất bại ===
-        if (!found2FAInput && !alreadySubmitted2FA) {
-          console.log('[Playwright] Locator không tìm thấy, thử fallback JS evaluate...');
-          try {
-            const fallbackResult = await safePageEvaluate(page, (totpCode) => {
-              // Tìm tất cả input, ưu tiên input visible và chưa bị disabled
-              const allInputs = Array.from(document.querySelectorAll('input'));
-              const candidates = allInputs.filter(el => {
-                if (el.disabled || el.getAttribute('aria-busy') === 'true') return false;
-                const rect = el.getBoundingClientRect();
-                const style = window.getComputedStyle(el);
-                const isVisible = rect.width > 0 && rect.height > 0 &&
-                  style.display !== 'none' && style.visibility !== 'hidden';
-                const isHiddenType = el.type === 'hidden' || el.type === 'submit' || el.type === 'checkbox' || el.type === 'radio';
-                return isVisible && !isHiddenType;
-              });
-
-              if (candidates.length === 0) return { success: false, reason: 'Không tìm thấy input visible/enabled nào' };
-
-              // Ưu tiên theo thứ tự: numeric inputmode > tel type > text type > bất kỳ
-              const prioritized = candidates.sort((a, b) => {
-                const score = (el) => {
-                  if (el.inputMode === 'numeric' || el.autocomplete === 'one-time-code') return 0;
-                  if (el.type === 'tel' || el.type === 'number') return 1;
-                  if (el.name?.includes('code') || el.name?.includes('approvals') || el.id?.includes('code')) return 2;
-                  if (el.type === 'text') return 3;
-                  return 4;
-                };
-                return score(a) - score(b);
-              });
-
-              const target = prioritized[0];
-              // Nếu ô đã chứa sẵn mã 6 số và đang xử lý, không ghi đè
-              if (target.value && target.value.trim() === totpCode) {
-                return { success: true, alreadyFilled: true, inputInfo: { type: target.type, id: target.id } };
-              }
-              // Focus, clear, và nhập mã
-              target.focus();
-              target.value = '';
-              // Dispatch input event để React nhận
-              target.dispatchEvent(new Event('input', { bubbles: true }));
-              target.dispatchEvent(new Event('change', { bubbles: true }));
-
-              // Set value qua nativeInputValueSetter (bypass React controlled input)
-              const nativeInputValueSetter = Object.getOwnPropertyDescriptor(
-                window.HTMLInputElement.prototype, 'value'
-              ).set;
-              nativeInputValueSetter.call(target, totpCode);
-              target.dispatchEvent(new Event('input', { bubbles: true }));
-              target.dispatchEvent(new Event('change', { bubbles: true }));
-
-              return {
-                success: true,
-                inputInfo: {
-                  type: target.type,
-                  name: target.name,
-                  id: target.id,
-                  placeholder: target.placeholder,
-                },
-                totalCandidates: candidates.length,
-              };
-            }, freshToken);
-
-            if (fallbackResult && fallbackResult.success) {
-              console.log(`[Playwright] Fallback JS đã điền mã 2FA thành công vào input:`, JSON.stringify(fallbackResult.inputInfo));
-              found2FAInput = true;
-              filledByFallback = true;
-            } else {
-              console.log(`[Playwright] Fallback JS thất bại:`, fallbackResult?.reason || 'unknown');
-            }
-          } catch (fallbackErr) {
-            console.log('[Playwright] Fallback JS lỗi:', fallbackErr.message);
-          }
-        }
-
-        if (alreadySubmitted2FA) {
-          console.log('[Playwright] Facebook đang xử lý/chuyển trang remember_browser sau 2FA, bỏ qua bước điền lại.');
-          await page.waitForTimeout(3000);
-        } else if (found2FAInput) {
-          // Chỉ fill bằng locator nếu fallback chưa điền VÀ input vẫn còn enabled
-          if (!filledByFallback && await codeInput.isVisible({ timeout: 1000 }).catch(() => false)) {
-            const isEnabled = await codeInput.isEnabled({ timeout: 1500 }).catch(() => false);
-            if (isEnabled) {
-              console.log('[Playwright] Tìm thấy ô nhập 2FA bằng locator, tiến hành điền mã...');
-              await codeInput.fill(freshToken, { timeout: 6000 }).catch(err => {
-                console.warn('[Playwright] Bỏ qua lỗi fill 2FA (có thể trang đã chuyển tiếp):', err.message);
-              });
-            } else {
-              console.log('[Playwright] Ô nhập 2FA đã disabled/đang submit, bỏ qua bước điền.');
-            }
-          }
-          await page.waitForTimeout(500);
-
-          if (!page.url().includes('remember_browser')) {
-            // Tìm nút Continue/Submit
-            const continue2FA = page.locator(
-              'div[role="button"]:has-text("Continue"):visible, ' +
-              'div[role="button"]:has-text("Tiếp tục"):visible, ' +
-              'button:has-text("Continue"):visible, ' +
-              'button:has-text("Tiếp tục"):visible, ' +
-              'button:has-text("Submit"):visible, ' +
-              'button:has-text("Gửi"):visible, ' +
-              'button:has-text("Xác nhận"):visible, ' +
-              '#checkpointSubmitButton:visible, ' +
-              'button[type="submit"]:visible'
-            ).first();
-
-            if (await continue2FA.isVisible({ timeout: 3000 }).catch(() => false)) {
-              console.log('[Playwright] Tìm thấy nút Continue/Submit (2FA), click...');
-              await continue2FA.click({ force: true }).catch(() => { });
-            } else {
-              console.log('[Playwright] Không tìm thấy nút Continue, thử nhấn Enter...');
-              try {
-                await page.keyboard.press('Enter');
-              } catch (e) {
-                console.log('[Playwright] Lỗi nhấn Enter:', e.message);
-              }
-            }
-          }
-
-          await page.waitForTimeout(7000);
-        } else {
-          console.log('[Playwright] KHÔNG tìm thấy ô nhập 2FA bằng cả locator lẫn fallback JS.');
-        }
-      }
-    }
-
-    console.log('[Playwright] Đang xử lý các popup Lưu trình duyệt nếu có...');
-    // Xử lý màn hình "Lưu trình duyệt" (Save Browser) hoặc thông báo tạm
-    await dismissFacebookPopups(page);
-    try {
-      const trustBtn = page.locator(
-        'div[role="button"]:has-text("Trust this device"):visible, ' +
-        'button:has-text("Trust this device"):visible, ' +
-        'div[role="button"]:has-text("Tin cậy thiết bị"):visible, ' +
-        'button:has-text("Tin cậy thiết bị"):visible, ' +
-        'div[role="button"]:has-text("Continue"):visible, ' +
-        'div[role="button"]:has-text("Tiếp tục"):visible, ' +
-        'button:has-text("Save Browser"):visible, ' +
-        'button:has-text("Lưu trình duyệt"):visible, ' +
-        'button[value="OK"]:visible, ' +
-        '#checkpointSubmitButton:visible'
-      ).first();
-      if (await trustBtn.isVisible({ timeout: 3000 }).catch(() => false)) {
-        await trustBtn.click({ force: true });
-        await page.waitForTimeout(3000);
-      }
-    } catch (e) { }
-
-    await dismissFacebookPopups(page);
-
-    // Xác minh chắc chắn đã vào được Facebook thật sự trước khi báo thành công
-    const verifiedLoggedIn = await waitAndCheckFacebookLoggedIn(browser, page, 5000);
-    let cookieStr = '';
-    try {
-      const cookies = await browser.cookies('https://www.facebook.com');
-      if (cookies.some(c => c.name === 'c_user' && c.value && String(c.value).trim() !== '')) {
-        cookieStr = cookies.map(c => `${c.name}=${c.value}`).join('; ');
-      }
-    } catch (e) { }
-
-    if (!verifiedLoggedIn || !cookieStr) {
-      const endGate = await detectHumanVerificationGate(page);
-      return {
-        success: false,
-        needsManualVerification: true,
-        error: endGate.isBlockedByCaptcha
-          ? 'Facebook yêu cầu xác minh CAPTCHA ("Tôi không phải là người máy"). Vui lòng tự xác minh trên cửa sổ Chrome đang mở.'
-          : `Đăng nhập chưa hoàn tất (URL: ${page.url()}). Vui lòng hoàn tất xác minh trên cửa sổ Chrome đang mở.`
-      };
-    }
-
-    await syncCookiesToApi(browser, id, authToken, workspaceId);
-
-    return { success: true, message: 'Login completed', cookie: cookieStr };
-
+    // The user completes sign-in in this window. Opening it never releases a hold.
+    const response = await page.goto('https://www.facebook.com/', { waitUntil: 'domcontentloaded', timeout: 30000 });
+    if (!response?.ok()) throw new Error('Không tải được Facebook.');
+    return { success: true, manualOnly: true };
   } catch (error) {
-    console.error('[Playwright Runner Error]', error);
-    throw error;
+    throw new Error(isNetworkOrProxyFailure(error)
+      ? 'Không kết nối được Facebook. Kiểm tra mạng hoặc proxy.'
+      : 'Không mở được hồ sơ Facebook. Hãy kiểm tra trình duyệt và proxy.');
   }
 }
 
@@ -1220,7 +769,7 @@ if (!fs.existsSync(screenshotsDir)) {
 setInterval(async () => {
   // Clean up stale screenshots if browser is closed
   for (const profileId of latestScreenshots.keys()) {
-    if (!activeBrowsers.has(profileId)) {
+    if (!activeBrowsers.has(profileId) || activeBrowsers.get(profileId)?.manualSession) {
       latestScreenshots.delete(profileId);
       try {
         const p = path.join(screenshotsDir, `${profileId}.jpg`);
@@ -1231,7 +780,7 @@ setInterval(async () => {
 
   for (const [profileId, browser] of activeBrowsers.entries()) {
     try {
-      if (!browser) continue;
+      if (!browser || browser.manualSession) continue;
       const pages = await browser.pages();
       // Ưu tiên tab Facebook, hoặc tab đang active
       let page = pages.find(p => p.url().includes('facebook.com') && !p.isClosed());

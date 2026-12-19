@@ -229,16 +229,12 @@ export default function BuffSystem() {
       Array.isArray(order.config?.usedAccountIds) ? order.config.usedAccountIds : []
     );
 
-    let candidateAccounts = accounts;
-    if (order.config?.selectedAccountIds && Array.isArray(order.config.selectedAccountIds) && order.config.selectedAccountIds.length > 0) {
+    let candidateAccounts = accounts.filter(a => a.status === 'LIVE');
+    if (Array.isArray(order.config?.selectedAccountIds) && order.config.selectedAccountIds.length > 0) {
       const selectedSet = new Set(order.config.selectedAccountIds);
-      const matched = accounts.filter(a => selectedSet.has(a.id) || selectedSet.has(a.profileId));
-      if (matched.length > 0) candidateAccounts = matched;
-    } else {
-      const liveAccounts = accounts.filter(a => a.status === 'LIVE' || a.status === 'ACTIVE');
-      candidateAccounts = liveAccounts.length > 0 ? liveAccounts : accounts.filter(a => a.status !== 'DEAD');
+      candidateAccounts = candidateAccounts.filter(a => selectedSet.has(a.id) || selectedSet.has(a.profileId));
     }
-    
+
     if (candidateAccounts.length === 0) {
       toast.error('Không có tài khoản khả dụng nào để chạy buff.');
       return;

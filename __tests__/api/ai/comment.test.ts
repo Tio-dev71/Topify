@@ -73,8 +73,9 @@ it('skips a legacy scheduled post without typing, submitting, or logging a succe
   const { taskFbBuffPost } = await import('@/electron-app/automation-actions.js');
   const fetch = vi.fn().mockResolvedValue(Response.json({ success: false }, { status: 503 }));
   vi.stubGlobal('fetch', fetch);
-  const url = 'https://example.invalid/posts/test';
+  const url = 'https://www.facebook.com/fixture/posts/test';
   const page = {
+    locator: () => ({ count: async () => 0 }),
     goto: vi.fn(), isClosed: () => false, url: () => url, waitForTimeout: vi.fn(),
     waitForFunction: vi.fn().mockResolvedValue(true), keyboard: { press: vi.fn(), insertText: vi.fn(), type: vi.fn() },
     evaluate: vi.fn()

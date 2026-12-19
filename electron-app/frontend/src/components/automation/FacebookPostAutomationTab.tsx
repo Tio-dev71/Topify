@@ -280,8 +280,8 @@ export function FacebookPostAutomationTab() {
       const res = await api.get('/facebook-accounts');
       if (Array.isArray(res.data)) {
         setAccounts(res.data);
-        const active = res.data.filter(a => a.status === 'LIVE' || a.status === 'ACTIVE');
-        setSelectedAccountIds(new Set((active.length > 0 ? active : res.data).map(a => a.id)));
+        const active = res.data.filter(a => a.status === 'LIVE');
+        setSelectedAccountIds(new Set(active.map(a => a.id)));
       }
     } catch (e) {
       console.error('Failed to load facebook accounts', e);
@@ -310,7 +310,7 @@ export function FacebookPostAutomationTab() {
       action: 'scan', ...params,
     }, { timeout: 60000 })).data;
     const desktop = local && (() => local({
-      ...params, accounts: accounts.map(({ id, uid, profileId, status, proxy }) => ({ id, uid, profileId, status, proxy })),
+      ...params, ...getElectronAuthContext(), accounts: accounts.map(({ id, uid, profileId, status, proxy }) => ({ id, uid, profileId, status, proxy })),
     }));
     return scanSources(desktop ? [desktop, server] : [server], skip);
   };
@@ -342,7 +342,9 @@ export function FacebookPostAutomationTab() {
       if (!runTask) throw new Error('Cần mở ứng dụng Topify Desktop để chạy lịch.');
 
       // 3. Có bài mới chưa tương tác! Lấy pool tài khoản LIVE
-      const liveAccounts = accounts.filter(a => a.status === 'LIVE' || a.status === 'ACTIVE');
+      const { data: currentAccounts } = await api.get<FbAccount[]>('/facebook-accounts');
+      setAccounts(currentAccounts);
+      const liveAccounts = currentAccounts.filter(a => a.status === 'LIVE');
       const pool = liveAccounts;
 
       if (pool.length === 0) {
@@ -718,6 +720,13 @@ export function FacebookPostAutomationTab() {
     const commentsList = useAiComment ? [] : commentsStr.split('\n').map(c => c.trim()).filter(Boolean);
 
     try {
+      const { data: latest } = await api.get<FbAccount[]>('/facebook-accounts');
+      setAccounts(latest);
+      const candidateAccounts = latest.filter(a => a.status === 'LIVE' && selectedAccountIds.has(a.id));
+      if (!candidateAccounts.length) {
+        toast.warning('Không có tài khoản LIVE trong danh sách đã chọn.');
+        return;
+      }
       const res = await api.post('/automation/facebook-posts', {
         action: 'start',
         name: `Auto Like (${likesPerPost}x) & Cmt (${commentsPerPost}x) - ${pageTitle || 'FB Page'} (${postsToRun.length} bài)`,
@@ -727,7 +736,7 @@ export function FacebookPostAutomationTab() {
         commentsPerPost,
         comments: commentsList,
         useAiComment,
-        accountIds: Array.from(selectedAccountIds),
+        accountIds: candidateAccounts.map(a => a.id),
         delaySeconds,
         maxAgeHours: MAX_POST_AGE_HOURS,
       });
@@ -753,7 +762,6 @@ export function FacebookPostAutomationTab() {
 
       // @ts-ignore
       if (window.electron && window.electron.startAutomationTask) {
-        const candidateAccounts = accounts.filter(a => selectedAccountIds.has(a.id));
         const realProfileIds = candidateAccounts.map(a => a.profileId || a.id);
 
         // @ts-ignore
@@ -781,7 +789,9 @@ export function FacebookPostAutomationTab() {
           const finalComments = runnerRes?.totalCommentsExecuted !== undefined ? runnerRes.totalCommentsExecuted : executingProgress.executedComments;
 
           if (runnerRes?.success) {
-            toast.success('Tác vụ tự động Facebook đã hoàn thành xuất sắc!');
+            const skipped = runnerRes.results?.filter((r: any) => r.skipped) || [];
+            if (skipped.length) toast.warning(`Bỏ qua ${skipped.length} tài khoản. ${skipped[0].error}`);
+            else toast.success('Đã kết thúc tác vụ Facebook.');
             await api.post('/automation/facebook-posts', {
               action: 'update_progress',
               taskId: newTask.id,
@@ -885,7 +895,7 @@ export function FacebookPostAutomationTab() {
     }
   };
 
-  const liveAccountsCount = accounts.filter(a => a.status === 'LIVE' || a.status === 'ACTIVE').length;
+  const liveAccountsCount = accounts.filter(a => a.status === 'LIVE').length;
 
   return (
     <div className="space-y-6 animate-fade-in text-gray-900 pb-12">

@@ -12,7 +12,8 @@ export async function GET(req: NextRequest) {
     }
 
     const { searchParams } = new URL(req.url);
-    const workspaceId = searchParams.get('workspaceId');
+    const workspaceId = session.user.role === 'SUPER_ADMIN' ? searchParams.get('workspaceId') : session.user.workspaceId;
+    if (!workspaceId && session.user.role !== 'SUPER_ADMIN') return NextResponse.json({ error: 'Workspace required' }, { status: 403 });
 
     const accounts = await prisma.facebookAccount.findMany({
       where: workspaceId ? { workspaceId } : {},
@@ -40,6 +41,7 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: 'Name is required' }, { status: 400 });
     }
 
+    if (!session.user.workspaceId && session.user.role !== 'SUPER_ADMIN') return NextResponse.json({ error: 'Workspace required' }, { status: 403 });
     const account = await prisma.facebookAccount.create({
       data: {
         name,
@@ -49,8 +51,8 @@ export async function POST(req: NextRequest) {
         cookie: cookie || null,
         proxy: proxy || null,
         profileId: `profile_${uuidv4()}`,
-        status: 'LIVE',
-        workspaceId: workspaceId || (session.user as any).workspaceId || null,
+        status: 'SESSION_EXPIRED',
+        workspaceId: (session.user.role === 'SUPER_ADMIN' && workspaceId) || session.user.workspaceId || null,
       }
     });
 
@@ -96,10 +98,18 @@ export async function PATCH(req: NextRequest) {
     if (twoFactorCode !== undefined) updateData.twoFactorCode = twoFactorCode || null;
     if (cookie !== undefined) updateData.cookie = cookie || null;
     if (proxy !== undefined) updateData.proxy = proxy || null;
-    if (status !== undefined) updateData.status = status;
+    if (status !== undefined) {
+      if (status !== 'CHECKPOINT' && status !== 'DEAD') {
+        return NextResponse.json({ error: 'Hãy xác minh phiên đăng nhập trên Desktop.' }, { status: 409 });
+      }
+      updateData.status = status;
+    }
+    if (session.user.role !== 'SUPER_ADMIN' && !session.user.workspaceId) {
+      return NextResponse.json({ error: 'Workspace required' }, { status: 403 });
+    }
 
     const account = await prisma.facebookAccount.update({
-      where: { id },
+      where: { id, ...(session.user.role === 'SUPER_ADMIN' ? {} : { workspaceId: session.user.workspaceId }) },
       data: updateData
     });
 
@@ -142,8 +152,11 @@ export async function DELETE(req: NextRequest) {
       select: { name: true, workspaceId: true },
     });
 
+    if (!existing || (session.user.role !== 'SUPER_ADMIN' && (!session.user.workspaceId || existing.workspaceId !== session.user.workspaceId))) {
+      return NextResponse.json({ error: 'Account not found' }, { status: 404 });
+    }
     await prisma.facebookAccount.delete({
-      where: { id }
+      where: { id, workspaceId: existing.workspaceId }
     });
 
     await recordAuditLog({

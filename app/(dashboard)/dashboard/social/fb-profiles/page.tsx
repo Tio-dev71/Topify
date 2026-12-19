@@ -139,7 +139,7 @@ export default function FbProfilesPage() {
       const res = await fetch('/api/fb-profiles', {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(editFormData)
+        body: JSON.stringify({ ...editFormData, status: editFormData.status === editingAccount?.status ? undefined : editFormData.status })
       });
 
       if (res.ok) {
@@ -333,7 +333,7 @@ export default function FbProfilesPage() {
                             </span>
                           ) : (
                             <span className="inline-flex items-center gap-1.5 text-zinc-400 font-medium text-xs bg-zinc-800 px-2.5 py-1 rounded-lg w-fit border border-zinc-700 whitespace-nowrap">
-                              <AlertCircle className="w-3.5 h-3.5 shrink-0" /> {acc.status}
+                              <AlertCircle className="w-3.5 h-3.5 shrink-0" /> {acc.status === 'SESSION_EXPIRED' ? 'Cần đăng nhập' : acc.status}
                             </span>
                           )}
                         </td>
@@ -551,7 +551,7 @@ export default function FbProfilesPage() {
                       </span>
                     ) : (
                       <span className="flex items-center gap-1.5 text-rose-400 font-medium text-xs">
-                        <XCircle className="w-3.5 h-3.5" /> {viewingAccount.status}
+                        <XCircle className="w-3.5 h-3.5" /> {viewingAccount.status === 'SESSION_EXPIRED' ? 'Cần đăng nhập' : viewingAccount.status}
                       </span>
                     )}
                   </div>
@@ -669,9 +669,10 @@ export default function FbProfilesPage() {
                         onChange={e => setEditFormData({...editFormData, status: e.target.value})}
                         className="w-full px-4 py-3 bg-zinc-950 border border-zinc-800 rounded-xl text-zinc-200 outline-none focus:ring-2 focus:ring-amber-500/50 focus:border-amber-500/50 transition-all appearance-none"
                       >
-                        <option value="LIVE">LIVE (Hoạt động)</option>
+                        <option value="LIVE" disabled>LIVE (Xác minh trên Desktop)</option>
+                        <option value="SESSION_EXPIRED" disabled>Cần đăng nhập trên Desktop</option>
                         <option value="CHECKPOINT">CHECKPOINT (Bị khóa)</option>
-                        <option value="ERROR">ERROR (Lỗi đăng nhập)</option>
+                        <option value="DEAD">DEAD (Đã khóa)</option>
                       </select>
                     </div>
                   </div>

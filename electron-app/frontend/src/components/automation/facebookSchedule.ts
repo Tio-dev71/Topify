@@ -111,7 +111,7 @@ export async function scanSources(
 interface RunnerResult {
   totalLikesExecuted?: number;
   totalCommentsExecuted?: number;
-  results?: { alreadyInteracted?: boolean; needsReview?: boolean }[];
+  results?: { skipped?: boolean; error?: string; alreadyInteracted?: boolean; needsReview?: boolean }[];
 }
 
 export function scheduleResult(result: RunnerResult | undefined, url: string) {
@@ -122,10 +122,12 @@ export function scheduleResult(result: RunnerResult | undefined, url: string) {
   const progress = confirmed
     ? { lastScannedPostUrl: url, interactedPostUrls: [url] }
     : needsReview ? { pendingReviewPostUrls: [url] } : {};
-  const message = confirmed
+  let message = confirmed
     ? (likes || comments ? `Đã xác nhận ${likes} lượt thích, ${comments} bình luận.` : 'Phát hiện tương tác trước đó.')
       + (needsReview ? ' Một số thao tác chưa xác nhận được.' : '')
     : needsReview ? 'Đã thao tác nhưng chưa xác nhận được. Tạm bỏ qua bài để tránh gửi trùng.'
       : 'Không ghi nhận tương tác nào. Bài vẫn được xét ở lần quét sau.';
+  const skipped = result?.results?.filter(r => r.skipped) || [];
+  if (skipped.length) message = `Bỏ qua ${skipped.length} tài khoản. ${skipped[0].error || ''} ${message}`;
   return { likes, comments, confirmed, progress, message };
 }

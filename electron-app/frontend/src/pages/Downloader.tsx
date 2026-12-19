@@ -4,7 +4,7 @@ import { useState, useEffect } from 'react';
 import { Link } from 'react-router-dom';
 import { Download, Link as LinkIcon, Loader2, Video, Music, AlertCircle, Send, Users, FolderOpen, Check } from 'lucide-react';
 import { toast } from 'sonner';
-import api from '../lib/axios';
+import api, { getElectronAuthContext } from '../lib/axios';
 
 interface MediaInfo {
   url: string;
@@ -143,7 +143,7 @@ export default function DownloaderPage() {
           setAccounts(res.data);
           // Auto select live accounts by default
           const liveIds = res.data.filter((a: any) => a.status === 'LIVE').map((a: any) => a.id);
-          setSelectedAccounts(liveIds.length > 0 ? liveIds : res.data.map((a: any) => a.id));
+          setSelectedAccounts(liveIds);
         }
       } catch (e) {
         console.error('Failed to load facebook accounts in Downloader:', e);
@@ -202,10 +202,12 @@ export default function DownloaderPage() {
     try {
       // Nếu chạy trong Desktop App Electron -> Chạy trực tiếp qua Playwright trên máy người dùng
       if (typeof window !== 'undefined' && window.electron?.postFacebookGroup) {
-        const targetAccounts = accounts.filter(a => selectedAccounts.includes(a.id) || selectedAccounts.includes(a.profileId));
+        const targetAccounts = accounts.filter(a => a.status === 'LIVE' && (selectedAccounts.includes(a.id) || selectedAccounts.includes(a.profileId)));
         const realProfileIds = targetAccounts.map(a => a.profileId || a.id);
 
+        if (!realProfileIds.length) throw new Error('Không có tài khoản LIVE được chọn.');
         const res = await window.electron.postFacebookGroup({
+          ...getElectronAuthContext(),
           videoUrl: targetVideo,
           groupUrl: groupUrl.trim(),
           caption,

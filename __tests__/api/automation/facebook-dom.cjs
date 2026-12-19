@@ -44,12 +44,14 @@ async function main() {
     });
     activeBrowsers.set('fixture', session);
     const launch = chromium.launch;
+    const originalFetch = global.fetch;
+    global.fetch = async () => Response.json({ id: 'test', uid: '1', success: true, status: 'LIVE', updatedAt: 'fixture', profileId: 'fixture' });
     let anonymousLaunches = 0;
     chromium.launch = async () => { anonymousLaunches++; throw new Error('unexpected public browser'); };
     try {
-      const accounts = [{ profileId: 'fixture', status: 'LIVE' }];
+      const accounts = [{ id: 'test', uid: '1', profileId: 'fixture', status: 'LIVE' }];
       for (const targetUrl of [base, 'facebook.com/SomePage']) {
-        const scan = await scanFacebookPostsLocal({ targetUrl, limit: 1, accounts });
+        const scan = await scanFacebookPostsLocal({ targetUrl, limit: 1, accounts, authToken: "fixture" });
         assert.ok(scan.success, scan.error);
         assert.equal(scan.source, 'local_playwright_auth');
         assert.equal(scan.posts[0].id, '9');
@@ -60,6 +62,7 @@ async function main() {
       assert.ok(visits.some(url => url.includes('/SomePage/')));
       assert.ok(visits.some(url => url.includes('/groups/1/')));
     } finally {
+      global.fetch = originalFetch;
       chromium.launch = launch;
       activeBrowsers.delete('fixture');
       await session.close();
